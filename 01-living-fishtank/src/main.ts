@@ -311,7 +311,7 @@ layout();
 const sunny = makeFish({
     name: 'Sunny',
     role: 'chomper',
-    rule: 'Eats whatever you drop, and darts off when anyone gets too close.',
+    rule: 'Follows your cursor while it is in the tank. Otherwise eats whatever you drop, and darts off when anyone gets too close.',
     body: '#ffd21f',
     dark: '#c99a00',
     light: '#fff2a6',
@@ -327,8 +327,8 @@ const ember = makeFish({
     dark: '#a3120c',
     light: '#ff9d8c',
     corner: 'tr',
-    size: 1.5,
-    speed: 3.4,
+    size: 1.75,
+    speed: 3.1,
 });
 const blush = makeFish({
     name: 'Blush',
@@ -338,8 +338,8 @@ const blush = makeFish({
     dark: '#d46aa8',
     light: '#ffe3f4',
     corner: 'tl',
-    size: 1.5,
-    speed: 3.1,
+    size: 1.75,
+    speed: 2.8,
 });
 const frost = makeFish({
     name: 'Frost',
@@ -349,8 +349,8 @@ const frost = makeFish({
     dark: '#0a93ad',
     light: '#b8f7ff',
     corner: 'br',
-    size: 1.5,
-    speed: 3.1,
+    size: 1.75,
+    speed: 2.8,
 });
 const tango = makeFish({
     name: 'Tango',
@@ -360,8 +360,8 @@ const tango = makeFish({
     dark: '#c9741a',
     light: '#ffe0b0',
     corner: 'bl',
-    size: 1.5,
-    speed: 3.1,
+    size: 1.75,
+    speed: 2.8,
 });
 fish = [sunny, ember, blush, frost, tango];
 for (const f of fish) if (f.role !== 'chomper') placeOnRails(f);
@@ -381,6 +381,9 @@ function switchMode(): void {
 }
 
 // ---- food and bubbles ----------------------------------------------------------------------------------------
+// Where the viewer's pointer is over the water, or null when it is elsewhere. Sunny swims to it.
+let cursor: Vec | null = null;
+
 const food: Food[] = [];
 const bubbles: Bubble[] = [];
 const POWER_EVERY = 5;
@@ -465,6 +468,11 @@ function chaseTarget(f: Fish): Vec {
 function think(f: Fish, dt: number): number {
   if (f === sunny) {
     f.bolt -= dt;
+    if (cursor !== null) {
+      f.bolt = 0;
+      f.target = keepIn(cursor);
+      return f.speed * clamp(len(sub(f.target, f.pos)) / (T * 2), 0, 1);
+    }
     const others = fish.filter((o) => o !== sunny && o.frightened <= 0 && o.homeward <= 0);
     const threat = nearest(sunny.pos, others);
     if (threat !== null && len(sub(threat.pos, sunny.pos)) < T * 3 && f.bolt < -1) {
@@ -908,8 +916,8 @@ function updateHint(): void {
   const left = POWER_EVERY - (drops % POWER_EVERY);
   hintEl.textContent =
     left === 1
-      ? 'Click the water to drop food. The next drop is a glowing pellet.'
-      : `Click the water to drop food. A glowing pellet comes in ${left} drops.`;
+      ? 'Sunny follows your cursor. Click the water to drop food. The next drop is a glowing pellet.'
+      : `Sunny follows your cursor. Click the water to drop food. A glowing pellet comes in ${left} drops.`;
 }
 
 let modeText = '';
@@ -930,7 +938,17 @@ fold.addEventListener('click', () => {
 window.addEventListener('keydown', (e) => {
   if (e.key === 't' || e.key === 'T') toggle.checked = !toggle.checked;
 });
-canvas.addEventListener('pointerdown', (e) => drop(e.clientX, e.clientY));
+canvas.addEventListener('pointerdown', (e) => {
+  drop(e.clientX, e.clientY);
+  if (e.pointerType === 'mouse') cursor = v(e.clientX, e.clientY);
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (e.pointerType === 'mouse' || e.buttons > 0) cursor = v(e.clientX, e.clientY);
+});
+for (const type of ['pointerleave', 'pointercancel'] as const) canvas.addEventListener(type, () => (cursor = null));
+canvas.addEventListener('pointerup', (e) => {
+  if (e.pointerType !== 'mouse') cursor = null;
+});
 window.addEventListener('resize', layout);
 
 updateHint();
