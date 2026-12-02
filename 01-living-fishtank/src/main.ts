@@ -161,8 +161,13 @@ let rows = 2;
 let links: Set<number>[] = [];
 
 const nodeAt = (i: number, j: number): number => j * cols + i;
-function nodePos(n: number): Vec {
+// The rails keep the big chasers' noses and tails off the glass.
+const railBox = () => {
   const w = water();
+  return { l: w.l + T * 0.8, r: w.r - T * 0.8, t: w.t, b: w.b };
+};
+function nodePos(n: number): Vec {
+  const w = railBox();
   const i = n % cols;
   const j = Math.floor(n / cols);
   return v(w.l + ((w.r - w.l) * i) / (cols - 1), w.t + ((w.b - w.t) * j) / (rows - 1));
@@ -185,8 +190,8 @@ const join = (a: number, b: number): void => {
 };
 
 function buildRails(): void {
-  const w = water();
-  const gap = T * 2.6;
+  const w = railBox();
+  const gap = T * 3.2;
   cols = Math.max(3, Math.round((w.r - w.l) / gap) + 1);
   rows = Math.max(3, Math.round((w.b - w.t) / gap) + 1);
   const count = cols * rows;
@@ -327,7 +332,7 @@ const ember = makeFish({
     dark: '#a3120c',
     light: '#ff9d8c',
     corner: 'tr',
-    size: 1.75,
+    size: 2.6,
     speed: 3.1,
 });
 const blush = makeFish({
@@ -338,7 +343,7 @@ const blush = makeFish({
     dark: '#d46aa8',
     light: '#ffe3f4',
     corner: 'tl',
-    size: 1.75,
+    size: 2.6,
     speed: 2.8,
 });
 const frost = makeFish({
@@ -349,7 +354,7 @@ const frost = makeFish({
     dark: '#0a93ad',
     light: '#b8f7ff',
     corner: 'br',
-    size: 1.75,
+    size: 2.6,
     speed: 2.8,
 });
 const tango = makeFish({
@@ -360,7 +365,7 @@ const tango = makeFish({
     dark: '#c9741a',
     light: '#ffe0b0',
     corner: 'bl',
-    size: 1.75,
+    size: 2.6,
     speed: 2.8,
 });
 fish = [sunny, ember, blush, frost, tango];
