@@ -39,6 +39,7 @@ interface Fish {
   homeward: number; // seconds left swimming home after being caught
   wander: Vec;
   bolt: number; // seconds left of a startled dart (chomper only)
+  retarget: number; // seconds until a chaser next works out where to aim
 }
 
 type FishKind = Pick<Fish, 'name' | 'role' | 'rule' | 'body' | 'dark' | 'light' | 'corner' | 'size' | 'speed'>;
@@ -183,6 +184,9 @@ function routeTo(from: Vec, to: Vec): Vec {
   return best;
 }
 
+// Chasers only rethink where to aim this often, and steer at that point in between.
+const RETARGET_EVERY = 1.5;
+
 // ---- the fish ------------------------------------------------------------------------------------------------
 function makeFish(kind: FishKind): Fish {
   const start = v(rand(0.25, 0.75) * W, rand(0.3, 0.6) * H);
@@ -197,6 +201,7 @@ function makeFish(kind: FishKind): Fish {
     homeward: 0,
     wander: start,
     bolt: 0,
+    retarget: rand(0, RETARGET_EVERY), // staggered, so they do not all turn at once
   };
 }
 
@@ -269,7 +274,10 @@ function switchMode(): void {
   mode = mode === 'scatter' ? 'chase' : 'scatter';
   modeLeft = mode === 'chase' ? CHASE_SECONDS : SCATTER_SECONDS;
   // As in the arcade, a change of mode makes everyone turn round.
-  for (const f of fish) if (f !== sunny && f.frightened <= 0 && f.homeward <= 0) f.vel = mul(f.vel, -0.8);
+  for (const f of fish) if (f !== sunny && f.frightened <= 0 && f.homeward <= 0) {
+    f.vel = mul(f.vel, -0.8);
+    f.retarget = 0; // a new mode means a new target straight away
+  }
 }
 
 // ---- food and bubbles ----------------------------------------------------------------------------------------
@@ -450,16 +458,22 @@ function think(f: Fish, dt: number): number {
 
   if (f.homeward > 0) {
     f.homeward -= dt;
+    f.retarget = 0; // aim afresh once home
     f.target = cornerPoint(f.corner ?? 'tl');
     return f.speed * 1.5;
   }
   if (f.frightened > 0) {
     f.frightened -= dt;
+    f.retarget = 0; // aim afresh once over the fright
     if (len(sub(f.wander, f.pos)) < T * 1.5 || Math.random() < dt * 0.4) f.wander = pickWander();
     f.target = f.wander;
     return f.speed * 0.6;
   }
-  f.target = keepIn(mode === 'chase' ? chaseTarget(f) : scatterTarget(f));
+  f.retarget -= dt;
+  if (f.retarget <= 0) {
+    f.retarget = RETARGET_EVERY;
+    f.target = keepIn(mode === 'chase' ? chaseTarget(f) : scatterTarget(f));
+  }
   return f.speed;
 }
 
