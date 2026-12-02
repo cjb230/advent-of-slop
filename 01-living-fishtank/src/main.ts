@@ -282,7 +282,16 @@ const bubbles: Bubble[] = [];
 const POWER_EVERY = 5;
 let drops = 0;
 let bubbleTimer = 0;
-const AUTO_FEED_AFTER = 30; // seconds with no food before the tank feeds itself
+const AUTO_FEED_AFTER = 30; // seconds with no food Sunny can reach before the tank feeds itself
+const SETTLED_LIFE = 60; // seconds food lasts once it has come to rest
+const KEEP_AWAY = 6; // lengths Sunny keeps from the chasers when it has nothing better to do
+
+// Whether Sunny's mouth can get to this food: Sunny is kept to the open water, and can stretch a little beyond.
+function canReach(fd: Food): boolean {
+  const w = water();
+  const stretch = sunny.size * T * 0.35;
+  return fd.pos.x > w.l - stretch && fd.pos.x < w.r + stretch && fd.pos.y > w.t - stretch && fd.pos.y < w.b + stretch;
+}
 let emptyFor = 0;
 
 function sprinkle(at: Vec): void {
@@ -290,7 +299,7 @@ function sprinkle(at: Vec): void {
   for (let i = 0; i < n; i++) {
     food.push({
       pos: v(at.x + rand(-T, T), at.y + rand(-T * 0.4, T * 0.4)),
-      vy: rand(18, 30),
+      vy: rand(9, 15),
       power: false,
       settled: 0,
       seed: rand(0, 9),
@@ -301,14 +310,14 @@ function sprinkle(at: Vec): void {
 function drop(x: number, y: number): void {
   drops++;
   const at = v(clamp(x, T, W - T), clamp(y, surface + 4, sandTop - T * 2));
-  if (drops % POWER_EVERY === 0) food.push({ pos: at, vy: rand(14, 20), power: true, settled: 0, seed: rand(0, 9) });
+  if (drops % POWER_EVERY === 0) food.push({ pos: at, vy: rand(7, 10), power: true, settled: 0, seed: rand(0, 9) });
   else sprinkle(at);
   updateHint();
 }
 
 // Feeds the tank when it has had no food for a while. Not counted towards the glowing pellet.
 function autoFeed(dt: number): void {
-  if (food.length > 0) {
+  if (food.some(canReach)) {
     emptyFor = 0;
     return;
   }
@@ -389,6 +398,15 @@ function escapeFrom(threats: Fish[]): Vec {
   return best;
 }
 
+// A spot to drift to that is well away from the chasers, if one turns up; otherwise the clearest spot found.
+function calmSpot(threats: Fish[]): Vec {
+  for (let i = 0; i < 8; i++) {
+    const spot = pickWander();
+    if (threats.every((o) => len(sub(o.pos, spot)) >= KEEP_AWAY * T)) return spot;
+  }
+  return escapeFrom(threats);
+}
+
 // Sets the fish's target and returns how fast it wants to swim, in T per second.
 function think(f: Fish, dt: number): number {
   if (f === sunny) {
@@ -405,7 +423,7 @@ function think(f: Fish, dt: number): number {
       f.bolt = 1.2;
     }
     const prey = nearest(sunny.pos, fish.filter((o) => o.frightened > 0 && o.homeward <= 0));
-    const meal = nearest(add(sunny.pos, mul(heading(sunny), T * 2)), food);
+    const meal = nearest(add(sunny.pos, mul(heading(sunny), T * 2)), food.filter(canReach));
     if (f.bolt > 0) {
       f.target = f.wander;
       return f.speed * 1.6;
@@ -418,7 +436,14 @@ function think(f: Fish, dt: number): number {
       f.target = meal.pos;
       return f.speed;
     }
-    if (len(sub(f.wander, f.pos)) < T * 1.5) f.wander = pickWander();
+    // Nothing to eat and no cursor: drift about, keeping clear of the chasers.
+    const tooClose = (p: Vec): boolean => others.some((o) => len(sub(o.pos, p)) < KEEP_AWAY * T);
+    if (tooClose(f.pos)) {
+      if (tooClose(f.wander)) f.wander = escapeFrom(others);
+      f.target = f.wander;
+      return f.speed;
+    }
+    if (len(sub(f.wander, f.pos)) < T * 1.5 || tooClose(f.wander)) f.wander = calmSpot(others);
     f.target = f.wander;
     return f.speed * 0.8;
   }
@@ -630,6 +655,7 @@ function drawSand(): void {
 
 function drawFood(): void {
   for (const f of food) {
+    ctx.globalAlpha = clamp((SETTLED_LIFE - f.settled) / 5, 0, 1); // fade out at the end
     if (f.power) {
       const pulse = 0.75 + Math.sin(now * 6 + f.seed) * 0.25;
       const g = ctx.createRadialGradient(f.pos.x, f.pos.y, 0, f.pos.x, f.pos.y, T * 0.9);
@@ -653,6 +679,7 @@ function drawFood(): void {
       ctx.restore();
     }
   }
+  ctx.globalAlpha = 1;
 }
 
 function drawBubbles(): void {
@@ -918,10 +945,10 @@ function frame(t: number): void {
   prune(food, (fd) => {
     if (fd.pos.y < sandTop - 3) {
       fd.pos.y += fd.vy * dt;
-      fd.pos.x += Math.sin(now * 1.5 + fd.seed) * dt * 10;
+      fd.pos.x += Math.sin(now * 1.5 + fd.seed) * dt * 6;
       return true;
     }
-    return (fd.settled += dt) < 25;
+    return (fd.settled += dt) < SETTLED_LIFE;
   });
 
   autoFeed(dt);
