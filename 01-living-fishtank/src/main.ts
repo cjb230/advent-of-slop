@@ -400,6 +400,7 @@ function respawn(): void {
   sunny.vel = v(0, -T * 2);
   sunny.bolt = 0;
   sunny.wander = pickWander();
+  evade = null;
   safeFor = SAFE_TIME;
   fadeIn = 1;
   for (const o of fish) {
@@ -533,49 +534,82 @@ function chaseTarget(f: Fish): Vec {
   }
 }
 
-// Where a chaser will be in LOOKAHEAD seconds if it keeps its current course. Sunny plans against these points
-// rather than where the chasers are now.
+// ---- Sunny's escape planning --------------------------------------------------------------------------------
+// Sunny looks LOOKAHEAD seconds ahead, assuming each chaser keeps its current course and speed, and judges a route by
+// how close any chaser comes to it at any moment along the way, not just by where the chasers end up.
 const LOOKAHEAD = 2;
-const ahead = (o: Fish): Vec => keepIn(add(o.pos, mul(o.vel, LOOKAHEAD)));
+const PLAN_STEP = 0.1; // seconds between the moments checked along a route
+const SAFE_CLEARANCE = 3; // lengths: a route that brings a chaser closer than this is not safe
+const ahead = (o: Fish, t = LOOKAHEAD): Vec => keepIn(add(o.pos, mul(o.vel, t)));
+const wrapX = (p: Vec): Vec => v(p.x < 0 ? p.x + W : p.x > W ? p.x - W : p.x, p.y);
 
-// Somewhere for Sunny to dart to: of a few spots it could reach, the one furthest from where every chaser will be.
-// Unlike running straight away from the nearest one, this cannot pin it into a corner.
-// `current`, if given, is weighed in too, with a small bonus, so Sunny only changes its mind for a clearly better spot.
-function escapeFrom(threats: Fish[], current?: Vec): Vec {
-  const score = (spot: Vec): number =>
-    Math.min(...threats.map((o) => len(sub(ahead(o), spot)))) - len(sub(spot, sunny.pos)) * 0.25;
+// The closest any chaser comes to Sunny over the next LOOKAHEAD seconds if Sunny swims for `dest` at `speed` (px/s),
+// through a tunnel if that is its route, and each chaser keeps its course. Measured to the chaser's body.
+function clearance(dest: Vec, speed: number, threats: Fish[]): number {
+  if (threats.length === 0) return Infinity;
+  const way = routeTo(sunny.pos, dest);
+  const dir = norm(sub(way, sunny.pos));
+  const reach = len(sub(way, sunny.pos));
+  let least = Infinity;
+  for (let t = PLAN_STEP; t <= LOOKAHEAD + 1e-6; t += PLAN_STEP) {
+    const me = wrapX(add(sunny.pos, mul(dir, Math.min(speed * t, reach))));
+    for (const o of threats) least = Math.min(least, len(sub(ahead(o, t), me)) - o.size * T * 0.5);
+  }
+  return least;
+}
+
+// The safest way out: of 16 directions, a few random spots and the current plan, the one whose route stays furthest
+// from every chaser the whole way. Beyond a comfortable margin shorter trips win, and the current plan gets a small
+// bonus so Sunny does not dither between equally good choices.
+function bestEscape(threats: Fish[], speed: number, current?: Vec): { spot: Vec; clear: number } {
+  const options: Vec[] = [];
+  for (let i = 0; i < 16; i++) {
+    const a = (i / 16) * Math.PI * 2;
+    options.push(keepIn(add(sunny.pos, v(Math.cos(a) * T * 7, Math.sin(a) * T * 7))));
+  }
+  for (let i = 0; i < 6; i++) options.push(pickWander());
+  const score = (clear: number, spot: Vec): number => Math.min(clear, 10 * T) - len(sub(spot, sunny.pos)) * 0.05;
   let best = current ?? pickWander();
-  let bestScore = score(best) + (current ? T : 0);
-  for (let i = 0; i < 8; i++) {
-    const spot = pickWander();
-    const s = score(spot);
-    if (s > bestScore) {
-      bestScore = s;
+  let bestClear = clearance(best, speed, threats);
+  let bestScore = score(bestClear, best) + (current ? T * 0.5 : 0);
+  for (const spot of options) {
+    const clear = clearance(spot, speed, threats);
+    const sc = score(clear, spot);
+    if (sc > bestScore) {
       best = spot;
+      bestClear = clear;
+      bestScore = sc;
     }
   }
-  return best;
+  return { spot: best, clear: bestClear };
 }
 
-// A spot to drift to that will be well away from the chasers, if one turns up; otherwise the clearest spot found.
-function calmSpot(threats: Fish[]): Vec {
+const escapeFrom = (threats: Fish[], speed: number, current?: Vec): Vec => bestEscape(threats, speed, current).spot;
+
+// A spot to drift to whose route is clear and which no chaser is heading for; otherwise the safest way out.
+function calmSpot(threats: Fish[], speed: number): Vec {
   for (let i = 0; i < 8; i++) {
     const spot = pickWander();
-    if (threats.every((o) => len(sub(ahead(o), spot)) >= KEEP_AWAY * T)) return spot;
+    const headedFor = threats.some((o) => len(sub(ahead(o), spot)) < KEEP_AWAY * T);
+    if (!headedFor && clearance(spot, speed, threats) >= SAFE_CLEARANCE * T) return spot;
   }
-  return escapeFrom(threats);
+  return escapeFrom(threats, speed);
 }
 
-// Sunny rethinks where to flee or drift this often: far more often than the chasers rethink their aim.
+// Sunny rethinks its route this often: far more often than the chasers rethink their aim.
 const REPLAN_EVERY = 0.25;
 let replanIn = 0;
+// A detour Sunny is taking because its intended route would have run into a chaser, or null.
+let evade: Vec | null = null;
 
 // Sets the fish's target and returns how fast it wants to swim, in T per second.
 function think(f: Fish, dt: number): number {
   if (f === sunny) {
     f.bolt -= dt;
     if (cursor !== null) {
+      // The viewer is steering: go where they say, even into trouble.
       f.bolt = 0;
+      evade = null;
       f.target = keepIn(cursor);
       return f.speed * clamp(len(sub(f.target, f.pos)) / (T * 2), 0, 1);
     }
@@ -585,36 +619,55 @@ function think(f: Fish, dt: number): number {
     if (replan) replanIn = REPLAN_EVERY;
     const threat = nearest(sunny.pos, others);
     if (threat !== null && len(sub(threat.pos, sunny.pos)) < T * 3 && f.bolt < -1) {
-      f.wander = escapeFrom(others);
+      f.wander = escapeFrom(others, f.speed * 1.6 * T);
       f.bolt = 1.2;
     }
     const prey = nearest(sunny.pos, fish.filter((o) => o.frightened > 0 && o.homeward <= 0));
     const meal = nearest(add(sunny.pos, mul(heading(sunny), T * 2)), food.filter(canReach));
+
+    // What Sunny would like to do...
+    let goal: Vec;
+    let speed: number;
     if (f.bolt > 0) {
-      if (replan) f.wander = escapeFrom(others, f.wander);
-      f.target = f.wander;
-      return f.speed * 1.6;
+      if (replan) f.wander = escapeFrom(others, f.speed * 1.6 * T, f.wander);
+      goal = f.wander;
+      speed = f.speed * 1.6;
+    } else if (prey !== null) {
+      goal = prey.pos;
+      speed = f.speed * 1.15;
+    } else if (meal !== null) {
+      goal = meal.pos;
+      speed = f.speed;
+    } else {
+      // Nothing to eat: drift about, keeping clear of the chasers.
+      const tooClose = (p: Vec): boolean => others.some((o) => len(sub(o.pos, p)) < KEEP_AWAY * T);
+      const spoiled = (p: Vec): boolean => others.some((o) => len(sub(ahead(o), p)) < KEEP_AWAY * T);
+      if (tooClose(f.pos)) {
+        if (replan) f.wander = escapeFrom(others, f.speed * T, f.wander);
+        speed = f.speed;
+      } else {
+        if (len(sub(f.wander, f.pos)) < T * 1.5 || (replan && spoiled(f.wander))) f.wander = calmSpot(others, f.speed * T);
+        speed = f.speed * 0.8;
+      }
+      goal = f.wander;
     }
-    if (prey !== null) {
-      f.target = prey.pos;
-      return f.speed * 1.15;
+
+    // ...unless that route runs into a chaser and there is a clearly safer way to go.
+    if (replan) {
+      const previous = evade;
+      evade = null;
+      const risk = clearance(goal, speed * T, others);
+      if (risk < SAFE_CLEARANCE * T) {
+        const out = bestEscape(others, Math.max(speed, f.speed) * T, previous ?? undefined);
+        if (out.clear > risk + T) evade = out.spot;
+      }
     }
-    if (meal !== null) {
-      f.target = meal.pos;
-      return f.speed;
+    if (evade !== null) {
+      f.target = evade;
+      return Math.max(speed, f.speed);
     }
-    // Nothing to eat and no cursor: drift about, keeping clear of the chasers.
-    const tooClose = (p: Vec): boolean => others.some((o) => len(sub(o.pos, p)) < KEEP_AWAY * T);
-    // A destination is spoiled if a chaser will be near it by the time Sunny could get there.
-    const spoiled = (p: Vec): boolean => others.some((o) => len(sub(ahead(o), p)) < KEEP_AWAY * T);
-    if (tooClose(f.pos)) {
-      if (replan) f.wander = escapeFrom(others, f.wander);
-      f.target = f.wander;
-      return f.speed;
-    }
-    if (len(sub(f.wander, f.pos)) < T * 1.5 || (replan && spoiled(f.wander))) f.wander = calmSpot(others);
-    f.target = f.wander;
-    return f.speed * 0.8;
+    f.target = goal;
+    return speed;
   }
 
   if (f.resting > 0) {
@@ -1042,6 +1095,16 @@ function drawSunny(): void {
 
 function drawTargets(): void {
   ctx.save();
+  ctx.strokeStyle = sunny.body;
+  ctx.globalAlpha = 0.8;
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([2, 5]);
+  ctx.beginPath();
+  ctx.moveTo(sunny.pos.x, sunny.pos.y);
+  const way = routeTo(sunny.pos, sunny.target);
+  ctx.lineTo(way.x, way.y);
+  ctx.stroke();
+  ctx.setLineDash([]);
   for (const f of fish) {
     if (f === sunny) continue;
     ctx.strokeStyle = f.body;
