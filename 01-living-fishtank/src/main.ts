@@ -1,4 +1,828 @@
-// The page starts here. This line only shows that it is published.
+// Living fishtank: five fish whose colours and habits are borrowed from a famous arcade maze.
+// One yellow fish eats the food you drop. The other four steer towards a target point, each worked out by its
+// own rule, and switch between scattering to their corner of the tank and chasing the yellow fish.
+import './style.css';
+
+type Vec = { x: number; y: number };
+const v = (x: number, y: number): Vec => ({ x, y });
+const add = (a: Vec, b: Vec): Vec => v(a.x + b.x, a.y + b.y);
+const sub = (a: Vec, b: Vec): Vec => v(a.x - b.x, a.y - b.y);
+const mul = (a: Vec, k: number): Vec => v(a.x * k, a.y * k);
+const len = (a: Vec): number => Math.hypot(a.x, a.y);
+const norm = (a: Vec): Vec => {
+  const l = len(a);
+  return l > 1e-6 ? v(a.x / l, a.y / l) : v(1, 0);
+};
+const limit = (a: Vec, max: number): Vec => (len(a) > max ? mul(norm(a), max) : a);
+const rand = (lo: number, hi: number): number => lo + Math.random() * (hi - lo);
+const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
+
+type Corner = 'tl' | 'tr' | 'bl' | 'br';
+type Role = 'chomper' | 'chaser' | 'ambusher' | 'flanker' | 'shy';
+
+interface Fish {
+  name: string;
+  role: Role;
+  rule: string;
+  body: string;
+  dark: string;
+  light: string;
+  corner: Corner | null;
+  size: number; // in tank units (T)
+  speed: number; // in T per second
+  pos: Vec;
+  vel: Vec;
+  target: Vec;
+  tail: number;
+  chomp: number;
+  frightened: number; // seconds left
+  homeward: number; // seconds left swimming home after being caught
+  wander: Vec;
+  bolt: number; // seconds left of a startled dart (chomper only)
+}
+
+type FishKind = Pick<Fish, 'name' | 'role' | 'rule' | 'body' | 'dark' | 'light' | 'corner' | 'size' | 'speed'>;
+
+interface Food {
+  pos: Vec;
+  vy: number;
+  power: boolean;
+  settled: number;
+  seed: number;
+}
+
+interface Bubble {
+  pos: Vec;
+  r: number;
+  vy: number;
+  seed: number;
+}
+
+interface Weed {
+  x: number;
+  h: number;
+  segs: number;
+  hue: number;
+  width: number;
+  phase: number;
+}
+
+interface Rock {
+  x: number;
+  w: number;
+  h: number;
+  shade: number;
+}
+
 const app = document.querySelector<HTMLElement>('#app');
 if (app === null) throw new Error('Missing #app in index.html');
-app.textContent = 'Nothing here yet.';
+
+const canvas = document.createElement('canvas');
+canvas.setAttribute('role', 'img');
+canvas.setAttribute('aria-label', 'An aquarium with five fish. Click the water to drop food.');
+const maybeCtx = canvas.getContext('2d');
+if (maybeCtx === null) throw new Error('No 2D canvas');
+const ctx: CanvasRenderingContext2D = maybeCtx;
+
+// ---- layout --------------------------------------------------------------------------------------------------
+let W = 0;
+let H = 0;
+let T = 24; // one "tile": every distance and speed is measured in it
+let surface = 0;
+let sandTop = 0;
+let weeds: Weed[] = [];
+let rocks: Rock[] = [];
+let fish: Fish[] = [];
+let now = 0;
+
+function layout(): void {
+  const oldW = W;
+  const oldH = H;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  canvas.style.width = `${W}px`;
+  canvas.style.height = `${H}px`;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  T = clamp(Math.min(W, H * 1.6) / 30, 14, 34);
+  surface = H * 0.07;
+  sandTop = H - clamp(H * 0.13, 50, 120);
+
+  if (oldW > 0) {
+    for (const f of fish) f.pos = v((f.pos.x / oldW) * W, (f.pos.y / oldH) * H);
+  }
+  weeds = [];
+  const n = Math.max(5, Math.round(W / 110));
+  for (let i = 0; i < n; i++) {
+    weeds.push({
+      x: (W * (i + rand(0.15, 0.85))) / n,
+      h: rand(0.25, 0.55) * (sandTop - surface),
+      segs: 9,
+      hue: rand(95, 150),
+      width: rand(T * 0.25, T * 0.5),
+      phase: rand(0, Math.PI * 2),
+    });
+  }
+  rocks = [];
+  const r = Math.max(3, Math.round(W / 260));
+  for (let i = 0; i < r; i++) {
+    rocks.push({ x: rand(0.05, 0.95) * W, w: rand(1.5, 3.5) * T, h: rand(0.8, 1.8) * T, shade: rand(0, 1) });
+  }
+  rocks.sort((a, b) => b.h - a.h);
+}
+
+// The water the fish may swim in, kept a little away from the glass, the surface and the sand.
+const water = () => ({ l: T * 1.2, r: W - T * 1.2, t: surface + T * 1.2, b: sandTop - T });
+const keepIn = (p: Vec): Vec => {
+  const w = water();
+  return v(clamp(p.x, w.l, w.r), clamp(p.y, w.t, w.b));
+};
+const cornerPoint = (c: Corner): Vec => {
+  const w = water();
+  return v(c[1] === 'l' ? w.l + T * 2 : w.r - T * 2, c[0] === 't' ? w.t + T * 1.5 : w.b - T * 1.5);
+};
+const pickWander = (): Vec => {
+  const w = water();
+  return v(rand(w.l, w.r), rand(w.t, w.b));
+};
+
+// ---- the fish ------------------------------------------------------------------------------------------------
+function makeFish(kind: FishKind): Fish {
+  const start = v(rand(0.25, 0.75) * W, rand(0.3, 0.6) * H);
+  return {
+    ...kind,
+    pos: start,
+    vel: v(rand(-1, 1) * T, rand(-0.3, 0.3) * T),
+    target: start,
+    tail: rand(0, 6),
+    chomp: 0,
+    frightened: 0,
+    homeward: 0,
+    wander: start,
+    bolt: 0,
+  };
+}
+
+layout();
+const sunny = makeFish({
+    name: 'Sunny',
+    role: 'chomper',
+    rule: 'Eats whatever you drop, and darts off when anyone gets too close.',
+    body: '#ffd21f',
+    dark: '#c99a00',
+    light: '#fff2a6',
+    corner: null,
+    size: 1.7,
+    speed: 4.4,
+});
+const ember = makeFish({
+    name: 'Ember',
+    role: 'chaser',
+    rule: 'Heads straight for Sunny. Scatters to the top right.',
+    body: '#ff2a1f',
+    dark: '#a3120c',
+    light: '#ff9d8c',
+    corner: 'tr',
+    size: 1.5,
+    speed: 3.9,
+});
+const blush = makeFish({
+    name: 'Blush',
+    role: 'ambusher',
+    rule: 'Aims four lengths ahead of Sunny, to meet it. Scatters to the top left.',
+    body: '#ffb3e0',
+    dark: '#d46aa8',
+    light: '#ffe3f4',
+    corner: 'tl',
+    size: 1.5,
+    speed: 3.6,
+});
+const frost = makeFish({
+    name: 'Frost',
+    role: 'flanker',
+    rule: 'Takes the line from Ember to just ahead of Sunny and doubles it, to cut Sunny off. Scatters to the bottom right.',
+    body: '#22e6ff',
+    dark: '#0a93ad',
+    light: '#b8f7ff',
+    corner: 'br',
+    size: 1.5,
+    speed: 3.6,
+});
+const tango = makeFish({
+    name: 'Tango',
+    role: 'shy',
+    rule: 'Chases Sunny, but loses its nerve within eight lengths and heads for the bottom left.',
+    body: '#ffb347',
+    dark: '#c9741a',
+    light: '#ffe0b0',
+    corner: 'bl',
+    size: 1.5,
+    speed: 3.6,
+});
+fish = [sunny, ember, blush, frost, tango];
+
+// ---- modes ---------------------------------------------------------------------------------------------------
+type Mode = 'scatter' | 'chase';
+const SCATTER_SECONDS = 7;
+const CHASE_SECONDS = 20;
+let mode: Mode = 'scatter';
+let modeLeft = SCATTER_SECONDS;
+
+function switchMode(): void {
+  mode = mode === 'scatter' ? 'chase' : 'scatter';
+  modeLeft = mode === 'chase' ? CHASE_SECONDS : SCATTER_SECONDS;
+  // As in the arcade, a change of mode makes everyone turn round.
+  for (const f of fish) if (f !== sunny && f.frightened <= 0 && f.homeward <= 0) f.vel = mul(f.vel, -0.8);
+}
+
+// ---- food and bubbles ----------------------------------------------------------------------------------------
+const food: Food[] = [];
+const bubbles: Bubble[] = [];
+const POWER_EVERY = 5;
+let drops = 0;
+let bubbleTimer = 0;
+
+function drop(x: number, y: number): void {
+  drops++;
+  const at = v(clamp(x, T, W - T), clamp(y, surface + 4, sandTop - T * 2));
+  if (drops % POWER_EVERY === 0) {
+    food.push({ pos: at, vy: rand(14, 20), power: true, settled: 0, seed: rand(0, 9) });
+  } else {
+    const n = 3 + Math.floor(Math.random() * 3);
+    for (let i = 0; i < n; i++) {
+      food.push({
+        pos: v(at.x + rand(-T, T), at.y + rand(-T * 0.4, T * 0.4)),
+        vy: rand(18, 30),
+        power: false,
+        settled: 0,
+        seed: rand(0, 9),
+      });
+    }
+  }
+  updateHint();
+}
+
+// Keeps the items for which keep() is true, in place.
+function prune<I>(list: I[], keep: (item: I) => boolean): void {
+  let j = 0;
+  for (const item of list) if (keep(item)) list[j++] = item;
+  list.length = j;
+}
+
+function puff(at: Vec, n: number): void {
+  for (let i = 0; i < n; i++) {
+    bubbles.push({ pos: v(at.x + rand(-4, 4), at.y + rand(-4, 4)), r: rand(1.5, 3.5), vy: rand(30, 60), seed: rand(0, 9) });
+  }
+}
+
+// ---- steering ------------------------------------------------------------------------------------------------
+const heading = (f: Fish): Vec => norm(f.vel);
+
+function nearest<I extends { pos: Vec }>(from: Vec, list: I[]): I | null {
+  let best: I | null = null;
+  let bestD = Infinity;
+  for (const item of list) {
+    const d = len(sub(item.pos, from));
+    if (d < bestD) {
+      bestD = d;
+      best = item;
+    }
+  }
+  return best;
+}
+
+function scatterTarget(f: Fish): Vec {
+  // Loop round the corner instead of parking on it.
+  const c = cornerPoint(f.corner ?? 'tl');
+  const a = now * 0.9 + fish.indexOf(f) * 1.7;
+  return add(c, v(Math.cos(a) * T * 1.6, Math.sin(a) * T * 1.1));
+}
+
+function chaseTarget(f: Fish): Vec {
+  const ahead = heading(sunny);
+  switch (f.role) {
+    case 'chaser':
+      return sunny.pos;
+    case 'ambusher':
+      return add(sunny.pos, mul(ahead, 4 * T));
+    case 'flanker': {
+      const pivot = add(sunny.pos, mul(ahead, 2 * T));
+      return add(ember.pos, mul(sub(pivot, ember.pos), 2));
+    }
+    case 'shy':
+      return len(sub(sunny.pos, f.pos)) > 8 * T ? sunny.pos : scatterTarget(f);
+    default:
+      return f.pos;
+  }
+}
+
+// Sets the fish's target and returns how fast it wants to swim, in T per second.
+function think(f: Fish, dt: number): number {
+  if (f === sunny) {
+    f.bolt -= dt;
+    const others = fish.filter((o) => o !== sunny && o.frightened <= 0 && o.homeward <= 0);
+    const threat = nearest(sunny.pos, others);
+    if (threat !== null && len(sub(threat.pos, sunny.pos)) < T * 2.2 && f.bolt < -1.2) {
+      f.wander = keepIn(add(sunny.pos, mul(norm(sub(sunny.pos, threat.pos)), T * 9)));
+      f.bolt = 0.9;
+    }
+    const prey = nearest(sunny.pos, fish.filter((o) => o.frightened > 0 && o.homeward <= 0));
+    const meal = nearest(add(sunny.pos, mul(heading(sunny), T * 2)), food);
+    if (f.bolt > 0) {
+      f.target = f.wander;
+      return f.speed * 1.6;
+    }
+    if (prey !== null) {
+      f.target = prey.pos;
+      return f.speed * 1.15;
+    }
+    if (meal !== null) {
+      f.target = meal.pos;
+      return f.speed;
+    }
+    if (len(sub(f.wander, f.pos)) < T * 1.5) f.wander = pickWander();
+    f.target = f.wander;
+    return f.speed * 0.6;
+  }
+
+  if (f.homeward > 0) {
+    f.homeward -= dt;
+    f.target = cornerPoint(f.corner ?? 'tl');
+    return f.speed * 1.5;
+  }
+  if (f.frightened > 0) {
+    f.frightened -= dt;
+    if (len(sub(f.wander, f.pos)) < T * 1.5 || Math.random() < dt * 0.4) f.wander = pickWander();
+    f.target = f.wander;
+    return f.speed * 0.6;
+  }
+  f.target = keepIn(mode === 'chase' ? chaseTarget(f) : scatterTarget(f));
+  return f.speed;
+}
+
+function frighten(): void {
+  for (const o of fish) {
+    if (o === sunny) continue;
+    o.frightened = 7;
+    o.homeward = 0;
+    o.vel = mul(o.vel, -1);
+    o.wander = pickWander();
+  }
+}
+
+function step(f: Fish, dt: number): void {
+  const maxSpeed = think(f, dt) * T;
+  const to = sub(f.target, f.pos);
+  const arrive = f === sunny ? 1 : clamp(len(to) / (T * 2), 0.35, 1);
+  let force = sub(mul(norm(to), maxSpeed * arrive), f.vel);
+
+  // Keep a body length from the others, and off the glass.
+  for (const o of fish) {
+    if (o === f) continue;
+    const away = sub(f.pos, o.pos);
+    const d = len(away);
+    const room = (f.size + o.size) * T * 0.55;
+    if (d < room) force = add(force, mul(norm(away), ((room - d) / room) * maxSpeed * 3));
+  }
+  const w = water();
+  const edge = T * 1.5;
+  if (f.pos.x < w.l + edge) force.x += ((w.l + edge - f.pos.x) / edge) * maxSpeed * 2;
+  if (f.pos.x > w.r - edge) force.x -= ((f.pos.x - (w.r - edge)) / edge) * maxSpeed * 2;
+  if (f.pos.y < w.t + edge) force.y += ((w.t + edge - f.pos.y) / edge) * maxSpeed * 2;
+  if (f.pos.y > w.b - edge) force.y -= ((f.pos.y - (w.b - edge)) / edge) * maxSpeed * 2;
+
+  f.vel = limit(add(f.vel, mul(limit(force, T * 9), dt * 2.2)), maxSpeed);
+  f.vel.y *= 1 - dt * 0.6; // fish swim mostly level
+  f.pos = add(f.pos, mul(f.vel, dt));
+  f.pos = v(clamp(f.pos.x, T * 0.6, W - T * 0.6), clamp(f.pos.y, surface + T * 0.6, sandTop - T * 0.4));
+  f.tail += dt * (3 + (len(f.vel) / T) * 2.2);
+
+  if (f !== sunny) {
+    if (Math.random() < dt * 0.08) puff(add(f.pos, mul(heading(f), f.size * T * 0.5)), 1);
+    return;
+  }
+  f.chomp = Math.max(0, f.chomp - dt * 3);
+  const mouth = add(f.pos, mul(heading(f), f.size * T * 0.45));
+  prune(food, (fd) => {
+    if (len(sub(fd.pos, mouth)) >= f.size * T * 0.45) return true;
+    if (fd.power) frighten();
+    f.chomp = 1;
+    return false;
+  });
+  for (const o of fish) {
+    if (o.frightened > 0 && o.homeward <= 0 && len(sub(o.pos, mouth)) < (f.size + o.size) * T * 0.4) {
+      o.frightened = 0;
+      o.homeward = 4;
+      f.chomp = 1;
+      puff(o.pos, 8);
+    }
+  }
+}
+
+// ---- drawing -------------------------------------------------------------------------------------------------
+const surfaceY = (x: number): number => surface + Math.sin(x * 0.03 + now * 2) * 2 + Math.sin(x * 0.011 - now) * 2;
+
+function drawWater(): void {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0f6b8c');
+  g.addColorStop(0.45, '#0a4c6e');
+  g.addColorStop(1, '#06263d');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // Light falling through the surface.
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 6; i++) {
+    const x = ((i + 0.5) / 6) * W + Math.sin(now * 0.25 + i * 1.3) * W * 0.05;
+    const spread = W * 0.04 + Math.sin(now * 0.4 + i) * W * 0.015;
+    const rg = ctx.createLinearGradient(0, surface, 0, sandTop);
+    rg.addColorStop(0, 'rgba(180,240,255,0.07)');
+    rg.addColorStop(1, 'rgba(180,240,255,0)');
+    ctx.fillStyle = rg;
+    ctx.beginPath();
+    ctx.moveTo(x - spread * 0.4, surface);
+    ctx.lineTo(x + spread * 0.4, surface);
+    ctx.lineTo(x + spread * 2.2 + W * 0.05, sandTop);
+    ctx.lineTo(x - spread * 0.8 + W * 0.05, sandTop);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Air above the water, and the rippling surface.
+  ctx.fillStyle = '#0c1a24';
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(W, 0);
+  for (let x = W; x >= -12; x -= 12) ctx.lineTo(x, surfaceY(x));
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(200,245,255,0.55)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let x = 0; x <= W + 12; x += 12) {
+    if (x === 0) ctx.moveTo(x, surfaceY(x));
+    else ctx.lineTo(x, surfaceY(x));
+  }
+  ctx.stroke();
+}
+
+function drawWeeds(back: boolean): void {
+  ctx.lineCap = 'round';
+  weeds.forEach((wd, i) => {
+    if (i % 2 === (back ? 1 : 0)) return;
+    let x = wd.x;
+    let y = sandTop + 6;
+    for (let s = 0; s < wd.segs; s++) {
+      const k = (s + 1) / wd.segs;
+      const sway = (Math.sin(now * 0.9 + wd.phase + s * 0.45) * 0.35 + Math.sin(now * 0.37 + wd.phase) * 0.2) * T * k * 3;
+      const nx = wd.x + sway;
+      const ny = sandTop + 6 - wd.h * k;
+      ctx.strokeStyle = `hsl(${wd.hue} ${back ? 40 : 55}% ${back ? 20 + k * 10 : 27 + k * 14}%)`;
+      ctx.lineWidth = wd.width * (1 - k * 0.55);
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(nx, ny);
+      ctx.stroke();
+      x = nx;
+      y = ny;
+    }
+  });
+}
+
+function drawSand(): void {
+  const g = ctx.createLinearGradient(0, sandTop - 10, 0, H);
+  g.addColorStop(0, '#c9a86a');
+  g.addColorStop(1, '#7d6236');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(0, H);
+  for (let x = 0; x <= W + 20; x += 20) ctx.lineTo(x, sandTop + Math.sin(x * 0.012) * 6 + Math.sin(x * 0.041) * 2);
+  ctx.lineTo(W, H);
+  ctx.closePath();
+  ctx.fill();
+  for (const r of rocks) {
+    const rg = ctx.createRadialGradient(r.x - r.w * 0.2, sandTop - r.h * 0.4, 2, r.x, sandTop, r.w);
+    rg.addColorStop(0, `hsl(200 8% ${48 + r.shade * 12}%)`);
+    rg.addColorStop(1, `hsl(205 12% ${18 + r.shade * 8}%)`);
+    ctx.fillStyle = rg;
+    ctx.beginPath();
+    ctx.ellipse(r.x, sandTop + r.h * 0.25, r.w * 0.5, r.h, 0, Math.PI, 0);
+    ctx.fill();
+  }
+}
+
+function drawFood(): void {
+  for (const f of food) {
+    if (f.power) {
+      const pulse = 0.75 + Math.sin(now * 6 + f.seed) * 0.25;
+      const g = ctx.createRadialGradient(f.pos.x, f.pos.y, 0, f.pos.x, f.pos.y, T * 0.9);
+      g.addColorStop(0, `rgba(255,240,200,${0.9 * pulse})`);
+      g.addColorStop(0.3, `rgba(255,220,150,${0.35 * pulse})`);
+      g.addColorStop(1, 'rgba(255,220,150,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(f.pos.x, f.pos.y, T * 0.9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff4dc';
+      ctx.beginPath();
+      ctx.arc(f.pos.x, f.pos.y, T * 0.28, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.save();
+      ctx.translate(f.pos.x, f.pos.y);
+      ctx.rotate(f.seed + now * 0.6);
+      ctx.fillStyle = '#e8b04a';
+      ctx.fillRect(-T * 0.12, -T * 0.08, T * 0.24, T * 0.16);
+      ctx.restore();
+    }
+  }
+}
+
+function drawBubbles(): void {
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(220,250,255,0.6)';
+  ctx.fillStyle = 'rgba(220,250,255,0.12)';
+  for (const b of bubbles) {
+    ctx.beginPath();
+    ctx.arc(b.pos.x, b.pos.y, b.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+}
+
+function palette(f: Fish): { body: string; dark: string; light: string } {
+  if (f.homeward > 0) return { body: 'rgba(255,255,255,0.16)', dark: 'rgba(255,255,255,0.1)', light: 'rgba(255,255,255,0.22)' };
+  if (f.frightened > 0) {
+    const flash = f.frightened < 2 && Math.floor(f.frightened * 4) % 2 === 0;
+    return flash ? { body: '#f4f4ff', dark: '#c8c8e8', light: '#ffffff' } : { body: '#2a3be0', dark: '#16208f', light: '#6f7cff' };
+  }
+  return f;
+}
+
+function drawFish(f: Fish): void {
+  const s = f.size * T;
+  const dir = heading(f);
+  const c = palette(f);
+  const flip = dir.x < 0;
+  ctx.save();
+  ctx.translate(f.pos.x, f.pos.y);
+  ctx.scale(flip ? -1 : 1, 1);
+  ctx.rotate(clamp(Math.atan2(dir.y, Math.abs(dir.x)), -0.6, 0.6)); // tilt a little, never belly-up
+
+  const wag = Math.sin(f.tail) * 0.35;
+
+  // Tail.
+  ctx.save();
+  ctx.translate(-s * 0.4, 0);
+  ctx.rotate(wag);
+  ctx.fillStyle = c.dark;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.quadraticCurveTo(-s * 0.2, -s * 0.05, -s * 0.34, -s * 0.26);
+  ctx.quadraticCurveTo(-s * 0.25, 0, -s * 0.34, s * 0.26);
+  ctx.quadraticCurveTo(-s * 0.2, s * 0.05, 0, 0);
+  ctx.fill();
+  ctx.restore();
+
+  // Dorsal fin.
+  ctx.fillStyle = c.dark;
+  ctx.beginPath();
+  ctx.moveTo(-s * 0.18, -s * 0.24);
+  ctx.quadraticCurveTo(-s * 0.05, -s * 0.48 - wag * s * 0.05, s * 0.14, -s * 0.26);
+  ctx.closePath();
+  ctx.fill();
+
+  // Belly fin. The four followers wear a scalloped hem, like a ghost's skirt.
+  ctx.beginPath();
+  if (f === sunny) {
+    ctx.moveTo(-s * 0.15, s * 0.22);
+    ctx.quadraticCurveTo(-s * 0.08, s * 0.38, s * 0.06, s * 0.24);
+  } else {
+    const x0 = -s * 0.26;
+    const x1 = s * 0.12;
+    const ripple = Math.sin(f.tail * 1.3) * s * 0.02;
+    ctx.moveTo(x0, s * 0.18);
+    ctx.lineTo(x0, s * 0.36 + ripple);
+    const n = 4;
+    for (let i = 0; i < n; i++) {
+      const a = x0 + ((x1 - x0) * i) / n;
+      const b = x0 + ((x1 - x0) * (i + 1)) / n;
+      ctx.quadraticCurveTo((a + b) / 2, s * 0.26 + ripple, b, s * 0.36 + ripple);
+    }
+    ctx.lineTo(x1, s * 0.2);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  // Body.
+  const g = ctx.createLinearGradient(0, -s * 0.3, 0, s * 0.3);
+  g.addColorStop(0, c.dark);
+  g.addColorStop(0.35, c.body);
+  g.addColorStop(1, c.light);
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(s * 0.5, 0);
+  ctx.bezierCurveTo(s * 0.32, -s * 0.34, -s * 0.3, -s * 0.32, -s * 0.44, 0);
+  ctx.bezierCurveTo(-s * 0.3, s * 0.3, s * 0.32, s * 0.32, s * 0.5, 0);
+  ctx.fill();
+
+  // Gill line.
+  ctx.strokeStyle = 'rgba(0,0,0,0.18)';
+  ctx.lineWidth = Math.max(1, s * 0.025);
+  ctx.beginPath();
+  ctx.arc(s * 0.12, 0, s * 0.2, -0.9, 0.9);
+  ctx.stroke();
+
+  // Pectoral fin, paddling.
+  ctx.fillStyle = c.dark;
+  ctx.beginPath();
+  ctx.ellipse(s * 0.06, s * 0.1, s * 0.12, s * 0.05, 0.6 + Math.sin(f.tail * 1.7) * 0.4, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (f === sunny) {
+    // A wedge of a mouth that opens wide when it eats.
+    const open = 0.1 + f.chomp * 0.5 + Math.abs(Math.sin(now * 5)) * 0.08;
+    ctx.fillStyle = '#1a1200';
+    ctx.beginPath();
+    ctx.moveTo(s * 0.3, s * 0.03);
+    ctx.lineTo(s * 0.56, s * 0.03 - s * open * 0.5);
+    ctx.lineTo(s * 0.56, s * 0.03 + s * open * 0.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(s * 0.24, -s * 0.11, s * 0.055, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(s * 0.255, -s * 0.125, s * 0.018, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // Big white eyes with blue pupils that look towards the target.
+    const scared = f.frightened > 0 && f.homeward <= 0;
+    const look = sub(f.target, f.pos);
+    const l = norm(v(look.x * (flip ? -1 : 1), look.y));
+    const eyes: [number, number][] = [
+      [s * 0.25, -s * 0.1],
+      [s * 0.36, -s * 0.08],
+    ];
+    for (const [ex, ey] of eyes) {
+      if (scared) {
+        ctx.fillStyle = '#ffd6c8';
+        ctx.fillRect(ex - s * 0.025, ey - s * 0.025, s * 0.05, s * 0.05);
+        continue;
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.ellipse(ex, ey, s * 0.055, s * 0.07, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#2121de';
+      ctx.beginPath();
+      ctx.arc(ex + l.x * s * 0.025, ey + l.y * s * 0.035, s * 0.03, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function drawTargets(): void {
+  ctx.save();
+  for (const f of fish) {
+    if (f === sunny) continue;
+    ctx.strokeStyle = f.body;
+    ctx.globalAlpha = 0.8;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([5, 6]);
+    ctx.beginPath();
+    ctx.moveTo(f.pos.x, f.pos.y);
+    ctx.lineTo(f.target.x, f.target.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const r = T * 0.35;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(f.target.x - r, f.target.y - r);
+    ctx.lineTo(f.target.x + r, f.target.y + r);
+    ctx.moveTo(f.target.x + r, f.target.y - r);
+    ctx.lineTo(f.target.x - r, f.target.y + r);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawGlass(): void {
+  const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.max(W, H) * 0.75);
+  g.addColorStop(0, 'rgba(0,0,0,0)');
+  g.addColorStop(1, 'rgba(0,10,20,0.5)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  const shine = ctx.createLinearGradient(0, 0, W * 0.25, 0);
+  shine.addColorStop(0, 'rgba(255,255,255,0.06)');
+  shine.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = shine;
+  ctx.fillRect(0, surface, W * 0.25, sandTop - surface);
+}
+
+// ---- the panel -----------------------------------------------------------------------------------------------
+const panel = document.createElement('aside');
+panel.className = 'panel';
+panel.innerHTML = `
+  <h1>Living fishtank</h1>
+  <p class="hint"></p>
+  <p class="mode" aria-live="polite"></p>
+  <ul class="cast">${fish
+    .map((f) => `<li><span class="swatch" style="--c:${f.body};--d:${f.dark}"></span><span><b>${f.name}</b> ${f.rule}</span></li>`)
+    .join('')}</ul>
+  <label class="toggle"><input type="checkbox" /> Show where each fish is aiming <kbd>T</kbd></label>
+  <button class="fold" type="button" aria-expanded="true">Hide</button>
+`;
+const hintEl = panel.querySelector<HTMLElement>('.hint')!;
+const modeEl = panel.querySelector<HTMLElement>('.mode')!;
+const toggle = panel.querySelector<HTMLInputElement>('input')!;
+const fold = panel.querySelector<HTMLButtonElement>('.fold')!;
+
+function updateHint(): void {
+  const left = POWER_EVERY - (drops % POWER_EVERY);
+  hintEl.textContent =
+    left === 1
+      ? 'Click the water to drop food. The next drop is a glowing pellet.'
+      : `Click the water to drop food. A glowing pellet comes in ${left} drops.`;
+}
+
+let modeText = '';
+function updateMode(): void {
+  const text = fish.some((f) => f.frightened > 0)
+    ? 'Sunny ate a glowing pellet, and the others are scared.'
+    : mode === 'chase'
+      ? `Chasing Sunny for ${Math.ceil(modeLeft)} s.`
+      : `Scattering to the corners for ${Math.ceil(modeLeft)} s.`;
+  if (text !== modeText) modeEl.textContent = modeText = text;
+}
+
+fold.addEventListener('click', () => {
+  const folded = panel.classList.toggle('folded');
+  fold.textContent = folded ? 'Who is who?' : 'Hide';
+  fold.setAttribute('aria-expanded', String(!folded));
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 't' || e.key === 'T') toggle.checked = !toggle.checked;
+});
+canvas.addEventListener('pointerdown', (e) => drop(e.clientX, e.clientY));
+window.addEventListener('resize', layout);
+
+updateHint();
+app.append(canvas, panel);
+if (window.innerWidth < 640) fold.click();
+if (new URLSearchParams(location.search).has('targets')) toggle.checked = true;
+
+// ---- the loop ------------------------------------------------------------------------------------------------
+let last = performance.now();
+
+function frame(t: number): void {
+  const dt = Math.min(0.05, Math.max(0, (t - last) / 1000));
+  last = t;
+  now += dt;
+
+  if (!fish.some((f) => f.frightened > 0)) {
+    modeLeft -= dt;
+    if (modeLeft <= 0) switchMode();
+  }
+  for (const f of fish) step(f, dt);
+
+  prune(food, (fd) => {
+    if (fd.pos.y < sandTop - 3) {
+      fd.pos.y += fd.vy * dt;
+      fd.pos.x += Math.sin(now * 1.5 + fd.seed) * dt * 10;
+      return true;
+    }
+    return (fd.settled += dt) < 25;
+  });
+
+  bubbleTimer -= dt;
+  if (bubbleTimer <= 0) {
+    bubbleTimer = rand(0.08, 0.25);
+    bubbles.push({ pos: v(W * 0.88 + rand(-3, 3), sandTop - 2), r: rand(1.5, 5), vy: rand(50, 90), seed: rand(0, 9) });
+  }
+  prune(bubbles, (b) => {
+    b.pos.y -= b.vy * dt;
+    b.pos.x += Math.sin(now * 3 + b.seed) * dt * 14;
+    return b.pos.y > surface;
+  });
+
+  drawWater();
+  drawWeeds(true);
+  drawSand();
+  drawFood();
+  for (const f of fish) if (f !== sunny) drawFish(f);
+  drawFish(sunny);
+  drawWeeds(false);
+  drawBubbles();
+  if (toggle.checked) drawTargets();
+  drawGlass();
+  updateMode();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
