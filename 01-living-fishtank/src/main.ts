@@ -153,6 +153,41 @@ const pickWander = (): Vec => {
   return v(rand(w.l, w.r), rand(w.t, w.b));
 };
 
+// ---- the side tunnels ---------------------------------------------------------------------------------------
+// Openings in the side glass at these heights (fractions of the way down the water). Sunny can swim out of one
+// side and in at the other; the chasers' rails do not wrap, so they never can.
+const TUNNELS = [0.15, 0.42];
+const tunnelYs = (): number[] => {
+  const w = water();
+  return TUNNELS.map((k) => w.t + (w.b - w.t) * k);
+};
+const mouthHalf = (): number => T * 1.3; // half the height of a tunnel mouth
+const laneHalf = (): number => T * 0.7; // how far off a tunnel's centre line Sunny may be and still pass
+
+function nearestTunnel(y: number): number {
+  let best = 0;
+  for (const ty of tunnelYs()) if (Math.abs(y - ty) < Math.abs(y - best)) best = ty;
+  return best;
+}
+const inLane = (y: number): boolean => Math.abs(y - nearestTunnel(y)) < laneHalf();
+
+// Where Sunny should head to reach `to`: straight there, or into a tunnel when going round is clearly shorter.
+function routeTo(from: Vec, to: Vec): Vec {
+  let best = to;
+  let bestCost = len(sub(to, from)) * 0.8;
+  for (const ty of tunnelYs()) {
+    for (const goLeft of [true, false]) {
+      const cost = len(sub(v(goLeft ? 0 : W, ty), from)) + len(sub(to, v(goLeft ? W : 0, ty)));
+      if (cost >= bestCost) continue;
+      bestCost = cost;
+      // Line up with the mouth first, then swim through it.
+      const lined = Math.abs(from.y - ty) < laneHalf() * 0.6;
+      best = lined ? v(goLeft ? -T * 3 : W + T * 3, ty) : v(goLeft ? T * 2 : W - T * 2, ty);
+    }
+  }
+  return best;
+}
+
 // ---- the hidden rails ----------------------------------------------------------------------------------------
 // Like the arcade maze, the chasers move along a grid of corridors. At each junction they take the next node
 // closest to their target, never turning back, so they cannot cut corners and are easy to outswim.
@@ -316,7 +351,7 @@ layout();
 const sunny = makeFish({
     name: 'Sunny',
     role: 'chomper',
-    rule: 'Follows your cursor while it is in the tank. Otherwise eats whatever you drop, and darts off when anyone gets too close.',
+    rule: 'Follows your cursor while it is in the tank, and can slip through the tunnels in the side glass, which the others cannot. Otherwise eats whatever you drop, and darts off when anyone gets too close.',
     body: '#ffd21f',
     dark: '#c99a00',
     light: '#fff2a6',
@@ -394,25 +429,40 @@ const bubbles: Bubble[] = [];
 const POWER_EVERY = 5;
 let drops = 0;
 let bubbleTimer = 0;
+const AUTO_FEED_AFTER = 30; // seconds with no food before the tank feeds itself
+let emptyFor = 0;
+
+function sprinkle(at: Vec): void {
+  const n = 3 + Math.floor(Math.random() * 3);
+  for (let i = 0; i < n; i++) {
+    food.push({
+      pos: v(at.x + rand(-T, T), at.y + rand(-T * 0.4, T * 0.4)),
+      vy: rand(18, 30),
+      power: false,
+      settled: 0,
+      seed: rand(0, 9),
+    });
+  }
+}
 
 function drop(x: number, y: number): void {
   drops++;
   const at = v(clamp(x, T, W - T), clamp(y, surface + 4, sandTop - T * 2));
-  if (drops % POWER_EVERY === 0) {
-    food.push({ pos: at, vy: rand(14, 20), power: true, settled: 0, seed: rand(0, 9) });
-  } else {
-    const n = 3 + Math.floor(Math.random() * 3);
-    for (let i = 0; i < n; i++) {
-      food.push({
-        pos: v(at.x + rand(-T, T), at.y + rand(-T * 0.4, T * 0.4)),
-        vy: rand(18, 30),
-        power: false,
-        settled: 0,
-        seed: rand(0, 9),
-      });
-    }
-  }
+  if (drops % POWER_EVERY === 0) food.push({ pos: at, vy: rand(14, 20), power: true, settled: 0, seed: rand(0, 9) });
+  else sprinkle(at);
   updateHint();
+}
+
+// Feeds the tank when it has had no food for a while. Not counted towards the glowing pellet.
+function autoFeed(dt: number): void {
+  if (food.length > 0) {
+    emptyFor = 0;
+    return;
+  }
+  emptyFor += dt;
+  if (emptyFor < AUTO_FEED_AFTER) return;
+  emptyFor = 0;
+  sprinkle(v(rand(0.15, 0.85) * W, surface + T * 0.5));
 }
 
 // Keeps the items for which keep() is true, in place.
@@ -534,7 +584,7 @@ function step(f: Fish, dt: number): void {
     if (Math.random() < dt * 0.08) puff(add(f.pos, mul(heading(f), f.size * T * 0.5)), 1);
     return;
   }
-  const to = sub(f.target, f.pos);
+  const to = sub(routeTo(f.pos, f.target), f.pos);
   let force = sub(mul(norm(to), maxSpeed), f.vel);
 
   // Keep a body length from the others, and off the glass.
@@ -547,15 +597,28 @@ function step(f: Fish, dt: number): void {
   }
   const w = water();
   const edge = T * 1.5;
-  if (f.pos.x < w.l + edge) force.x += ((w.l + edge - f.pos.x) / edge) * maxSpeed * 2;
-  if (f.pos.x > w.r - edge) force.x -= ((f.pos.x - (w.r - edge)) / edge) * maxSpeed * 2;
+  if (!inLane(f.pos.y)) {
+    if (f.pos.x < w.l + edge) force.x += ((w.l + edge - f.pos.x) / edge) * maxSpeed * 2;
+    if (f.pos.x > w.r - edge) force.x -= ((f.pos.x - (w.r - edge)) / edge) * maxSpeed * 2;
+  }
   if (f.pos.y < w.t + edge) force.y += ((w.t + edge - f.pos.y) / edge) * maxSpeed * 2;
   if (f.pos.y > w.b - edge) force.y -= ((f.pos.y - (w.b - edge)) / edge) * maxSpeed * 2;
 
   f.vel = limit(add(f.vel, mul(limit(force, T * 9), dt * 2.2)), maxSpeed);
   f.vel.y *= 1 - dt * 0.6; // fish swim mostly level
   f.pos = add(f.pos, mul(f.vel, dt));
-  f.pos = v(clamp(f.pos.x, T * 0.6, W - T * 0.6), clamp(f.pos.y, surface + T * 0.6, sandTop - T * 0.4));
+  f.pos = v(f.pos.x, clamp(f.pos.y, surface + T * 0.6, sandTop - T * 0.4));
+  const inside = f.pos.x >= T * 0.6 && f.pos.x <= W - T * 0.6;
+  if (!inside && inLane(f.pos.y)) {
+    // In a tunnel: keep to the lane, and come out of the other side.
+    const ty = nearestTunnel(f.pos.y);
+    const s = f.size * T;
+    f.pos.y = clamp(f.pos.y, ty - laneHalf(), ty + laneHalf());
+    if (f.pos.x < -s * 0.6) f.pos.x = W + s * 0.5;
+    else if (f.pos.x > W + s * 0.6) f.pos.x = -s * 0.5;
+  } else if (!inside) {
+    f.pos.x = clamp(f.pos.x, T * 0.6, W - T * 0.6);
+  }
   f.tail += dt * (3 + (len(f.vel) / T) * 2.2);
 
   f.chomp = Math.max(0, f.chomp - dt * 3);
@@ -623,6 +686,28 @@ function drawWater(): void {
     else ctx.lineTo(x, surfaceY(x));
   }
   ctx.stroke();
+}
+
+function drawTunnels(): void {
+  const h = mouthHalf();
+  for (const ty of tunnelYs()) {
+    for (const left of [true, false]) {
+      const x = left ? 0 : W;
+      const g = ctx.createRadialGradient(x, ty, 0, x, ty, h * 1.5);
+      g.addColorStop(0, 'rgba(2,10,18,0.95)');
+      g.addColorStop(0.55, 'rgba(2,10,18,0.75)');
+      g.addColorStop(1, 'rgba(2,10,18,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(x, ty, h * 1.5, h * 1.3, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(160,220,255,0.35)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(x, ty, h * 0.8, h, 0, left ? -Math.PI / 2 : Math.PI / 2, left ? Math.PI / 2 : Math.PI * 1.5);
+      ctx.stroke();
+    }
+  }
 }
 
 function drawWeeds(back: boolean): void {
@@ -921,8 +1006,8 @@ function updateHint(): void {
   const left = POWER_EVERY - (drops % POWER_EVERY);
   hintEl.textContent =
     left === 1
-      ? 'Sunny follows your cursor. Click the water to drop food. The next drop is a glowing pellet.'
-      : `Sunny follows your cursor. Click the water to drop food. A glowing pellet comes in ${left} drops.`;
+      ? 'Sunny follows your cursor. Click the water to drop food: the next drop is a glowing pellet. An empty tank is fed after 30 s.'
+      : `Sunny follows your cursor. Click the water to drop food: a glowing pellet comes in ${left} drops. An empty tank is fed after 30 s.`;
 }
 
 let modeText = '';
@@ -984,6 +1069,8 @@ function frame(t: number): void {
     return (fd.settled += dt) < 25;
   });
 
+  autoFeed(dt);
+
   bubbleTimer -= dt;
   if (bubbleTimer <= 0) {
     bubbleTimer = rand(0.08, 0.25);
@@ -996,6 +1083,7 @@ function frame(t: number): void {
   });
 
   drawWater();
+  drawTunnels();
   drawWeeds(true);
   drawSand();
   drawFood();
