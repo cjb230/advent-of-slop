@@ -540,15 +540,17 @@ const ahead = (o: Fish): Vec => keepIn(add(o.pos, mul(o.vel, LOOKAHEAD)));
 
 // Somewhere for Sunny to dart to: of a few spots it could reach, the one furthest from where every chaser will be.
 // Unlike running straight away from the nearest one, this cannot pin it into a corner.
-function escapeFrom(threats: Fish[]): Vec {
-  let best = pickWander();
-  let bestScore = -Infinity;
+// `current`, if given, is weighed in too, with a small bonus, so Sunny only changes its mind for a clearly better spot.
+function escapeFrom(threats: Fish[], current?: Vec): Vec {
+  const score = (spot: Vec): number =>
+    Math.min(...threats.map((o) => len(sub(ahead(o), spot)))) - len(sub(spot, sunny.pos)) * 0.25;
+  let best = current ?? pickWander();
+  let bestScore = score(best) + (current ? T : 0);
   for (let i = 0; i < 8; i++) {
     const spot = pickWander();
-    const nearestThreat = Math.min(...threats.map((o) => len(sub(ahead(o), spot))));
-    const score = nearestThreat - len(sub(spot, sunny.pos)) * 0.25;
-    if (score > bestScore) {
-      bestScore = score;
+    const s = score(spot);
+    if (s > bestScore) {
+      bestScore = s;
       best = spot;
     }
   }
@@ -564,6 +566,10 @@ function calmSpot(threats: Fish[]): Vec {
   return escapeFrom(threats);
 }
 
+// Sunny rethinks where to flee or drift this often: far more often than the chasers rethink their aim.
+const REPLAN_EVERY = 0.25;
+let replanIn = 0;
+
 // Sets the fish's target and returns how fast it wants to swim, in T per second.
 function think(f: Fish, dt: number): number {
   if (f === sunny) {
@@ -574,6 +580,9 @@ function think(f: Fish, dt: number): number {
       return f.speed * clamp(len(sub(f.target, f.pos)) / (T * 2), 0, 1);
     }
     const others = fish.filter((o) => o !== sunny && o.frightened <= 0 && o.homeward <= 0);
+    replanIn -= dt;
+    const replan = replanIn <= 0;
+    if (replan) replanIn = REPLAN_EVERY;
     const threat = nearest(sunny.pos, others);
     if (threat !== null && len(sub(threat.pos, sunny.pos)) < T * 3 && f.bolt < -1) {
       f.wander = escapeFrom(others);
@@ -582,6 +591,7 @@ function think(f: Fish, dt: number): number {
     const prey = nearest(sunny.pos, fish.filter((o) => o.frightened > 0 && o.homeward <= 0));
     const meal = nearest(add(sunny.pos, mul(heading(sunny), T * 2)), food.filter(canReach));
     if (f.bolt > 0) {
+      if (replan) f.wander = escapeFrom(others, f.wander);
       f.target = f.wander;
       return f.speed * 1.6;
     }
@@ -598,11 +608,11 @@ function think(f: Fish, dt: number): number {
     // A destination is spoiled if a chaser will be near it by the time Sunny could get there.
     const spoiled = (p: Vec): boolean => others.some((o) => len(sub(ahead(o), p)) < KEEP_AWAY * T);
     if (tooClose(f.pos)) {
-      if (spoiled(f.wander)) f.wander = escapeFrom(others);
+      if (replan) f.wander = escapeFrom(others, f.wander);
       f.target = f.wander;
       return f.speed;
     }
-    if (len(sub(f.wander, f.pos)) < T * 1.5 || spoiled(f.wander)) f.wander = calmSpot(others);
+    if (len(sub(f.wander, f.pos)) < T * 1.5 || (replan && spoiled(f.wander))) f.wander = calmSpot(others);
     f.target = f.wander;
     return f.speed * 0.8;
   }
