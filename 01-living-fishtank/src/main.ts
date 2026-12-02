@@ -40,6 +40,7 @@ interface Fish {
   wander: Vec;
   bolt: number; // seconds left of a startled dart (chomper only)
   retarget: number; // seconds until a chaser next works out where to aim
+  resting: number; // seconds left circling its corner after catching Sunny
 }
 
 type FishKind = Pick<Fish, 'name' | 'role' | 'rule' | 'body' | 'dark' | 'light' | 'corner' | 'size' | 'speed'>;
@@ -126,12 +127,96 @@ function layout(): void {
       phase: rand(0, Math.PI * 2),
     });
   }
+  const clearOfHouse = (x: number, room: number): boolean => Math.abs(x - W / 2) > HOUSE_W * T * 0.5 + room;
+  weeds = weeds.filter((wd) => clearOfHouse(wd.x, T * 0.5));
   rocks = [];
   const r = Math.max(3, Math.round(W / 260));
-  for (let i = 0; i < r; i++) {
-    rocks.push({ x: rand(0.05, 0.95) * W, w: rand(1.5, 3.5) * T, h: rand(0.8, 1.8) * T, shade: rand(0, 1) });
+  for (let i = 0, tries = 0; i < r && tries < 50; tries++) {
+    const rock = { x: rand(0.05, 0.95) * W, w: rand(1.5, 3.5) * T, h: rand(0.8, 1.8) * T, shade: rand(0, 1) };
+    if (!clearOfHouse(rock.x, rock.w * 0.5)) continue;
+    rocks.push(rock);
+    i++;
   }
   rocks.sort((a, b) => b.h - a.h);
+  buildHouse();
+}
+
+// ---- the rock house ------------------------------------------------------------------------------------------
+// A dome of stones at the bottom centre, where Sunny comes back after being caught.
+const HOUSE_W = 6; // in T
+const HOUSE_H = 3.8; // in T
+type Stone = { x: number; y: number; rx: number; ry: number; shade: number };
+let stones: Stone[] = [];
+
+const houseDoor = (): Vec => v(W / 2, sandTop - T * 1.1);
+
+function buildHouse(): void {
+  stones = [];
+  const w = HOUSE_W * T;
+  const h = HOUSE_H * T;
+  const rows = 4;
+  for (let row = 0; row < rows; row++) {
+    const k = (row + 0.5) / rows; // 0 at the bottom, 1 at the top
+    const y = sandTop + 4 - h * k * 0.92;
+    const half = (w / 2) * Math.sqrt(1 - k * k) * 0.95;
+    const count = Math.max(2, Math.round((half * 2) / (T * 1.15)));
+    for (let i = 0; i < count; i++) {
+      const x = W / 2 - half + ((i + 0.5) * half * 2) / count + (row % 2 ? T * 0.3 : 0);
+      if (Math.abs(x - W / 2) > half) continue;
+      stones.push({ x, y, rx: (half / count) * 1.05, ry: T * 0.5, shade: rand(0, 1) });
+    }
+  }
+}
+
+function drawHouse(): void {
+  const w = HOUSE_W * T;
+  const h = HOUSE_H * T;
+  const base = sandTop + 6;
+  const x = W / 2;
+  // The dome behind the stones.
+  ctx.fillStyle = '#3d4a52';
+  ctx.beginPath();
+  ctx.moveTo(x - w / 2, base);
+  ctx.bezierCurveTo(x - w / 2, base - h * 1.3, x + w / 2, base - h * 1.3, x + w / 2, base);
+  ctx.closePath();
+  ctx.fill();
+  // Stones, lit from above.
+  for (const st of stones) {
+    const g = ctx.createLinearGradient(0, st.y - st.ry, 0, st.y + st.ry);
+    g.addColorStop(0, `hsl(200 8% ${58 + st.shade * 12}%)`);
+    g.addColorStop(1, `hsl(205 12% ${28 + st.shade * 8}%)`);
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.ellipse(st.x, st.y, st.rx, st.ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(10,20,28,0.45)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+  // Moss on top.
+  ctx.fillStyle = 'hsl(120 40% 32%)';
+  for (let i = -2; i <= 2; i++) {
+    ctx.beginPath();
+    ctx.ellipse(x + i * T * 0.55, base - h + Math.abs(i) * T * 0.28, T * 0.45, T * 0.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // The doorway.
+  const dw = T * 1.1;
+  const dh = T * 2.3;
+  const g = ctx.createLinearGradient(0, base - dh, 0, base);
+  g.addColorStop(0, '#050b12');
+  g.addColorStop(1, '#0d1a24');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(x - dw, base);
+  ctx.lineTo(x - dw, base - dh + dw);
+  ctx.arc(x, base - dh + dw, dw, Math.PI, 0);
+  ctx.lineTo(x + dw, base);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(200,220,230,0.25)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
 }
 
 // The water the fish may swim in, kept a little away from the glass, the surface and the sand.
@@ -202,6 +287,7 @@ function makeFish(kind: FishKind): Fish {
     wander: start,
     bolt: 0,
     retarget: rand(0, RETARGET_EVERY), // staggered, so they do not all turn at once
+    resting: 0,
   };
 }
 
@@ -209,7 +295,7 @@ layout();
 const sunny = makeFish({
     name: 'Sunny',
     role: 'chomper',
-    rule: 'Follows your cursor while it is in the tank, and can slip through the tunnels in the side glass, which the others cannot. Otherwise eats whatever you drop, and darts off when anyone gets too close.',
+    rule: 'Follows your cursor while it is in the tank, and can slip through the tunnels in the side glass, which the others cannot. Otherwise eats whatever you drop, and darts off when anyone gets too close. If caught, it comes back out of the rock house.',
     body: '#ffd21f',
     dark: '#c99a00',
     light: '#fff2a6',
@@ -277,6 +363,64 @@ function switchMode(): void {
   for (const f of fish) if (f !== sunny && f.frightened <= 0 && f.homeward <= 0) {
     f.vel = mul(f.vel, -0.8);
     f.retarget = 0; // a new mode means a new target straight away
+  }
+}
+
+// ---- being caught -------------------------------------------------------------------------------------------
+// When a chaser gets Sunny, everything stops while it chomps; then Sunny comes back out of the rock house and
+// the chasers go and rest in their corners for a while.
+const CHOMP_TIME = 1.2;
+const REST_TIME = 4;
+const SAFE_TIME = 3; // Sunny cannot be caught again straight away
+let caught: { by: Fish; t: number; from: Vec } | null = null;
+let safeFor = 0;
+let fadeIn = 0;
+let timesCaught = 0;
+
+function catchable(o: Fish): boolean {
+  return o !== sunny && o.frightened <= 0 && o.homeward <= 0 && o.resting <= 0;
+}
+
+function checkCaught(): void {
+  if (caught !== null || safeFor > 0) return;
+  for (const o of fish) {
+    if (!catchable(o)) continue;
+    const nose = add(o.pos, mul(heading(o), o.size * T * 0.35));
+    if (len(sub(nose, sunny.pos)) < (o.size * 0.25 + sunny.size * 0.3) * T) {
+      caught = { by: o, t: 0, from: sunny.pos };
+      timesCaught++;
+      return;
+    }
+  }
+}
+
+function respawn(): void {
+  caught = null;
+  sunny.pos = houseDoor();
+  sunny.vel = v(0, -T * 2);
+  sunny.bolt = 0;
+  sunny.wander = pickWander();
+  safeFor = SAFE_TIME;
+  fadeIn = 1;
+  for (const o of fish) {
+    if (o === sunny) continue;
+    o.resting = REST_TIME;
+    o.frightened = 0;
+    o.homeward = 0;
+    o.chomp = 0;
+  }
+}
+
+// While a chomp is on: the catcher snaps its jaws, Sunny is drawn into its mouth, and everyone else holds still.
+function holdForChomp(f: Fish, dt: number): void {
+  if (caught === null) return;
+  f.tail += dt * 2;
+  if (f === caught.by) {
+    f.chomp = 1;
+  } else if (f === sunny) {
+    const mouth = add(caught.by.pos, mul(heading(caught.by), caught.by.size * T * 0.45));
+    const k = Math.min(1, caught.t / CHOMP_TIME);
+    sunny.pos = add(caught.from, mul(sub(mouth, caught.from), Math.min(1, k * 2)));
   }
 }
 
@@ -456,6 +600,12 @@ function think(f: Fish, dt: number): number {
     return f.speed * 0.8;
   }
 
+  if (f.resting > 0) {
+    f.resting -= dt;
+    f.retarget = 0; // aim afresh when the rest is over
+    f.target = keepIn(scatterTarget(f));
+    return f.speed * 1.3;
+  }
   if (f.homeward > 0) {
     f.homeward -= dt;
     f.retarget = 0; // aim afresh once home
@@ -488,15 +638,20 @@ function frighten(): void {
 }
 
 function step(f: Fish, dt: number): void {
+  if (caught !== null) {
+    holdForChomp(f, dt);
+    return;
+  }
   const maxSpeed = think(f, dt) * T;
   const free = f === sunny; // only Sunny may use the tunnels
   const to = sub(free ? routeTo(f.pos, f.target) : f.target, f.pos);
   const arrive = free ? 1 : clamp(len(to) / (T * 2), 0.35, 1);
   let force = sub(mul(norm(to), maxSpeed * arrive), f.vel);
 
-  // Keep a body length from the others, and off the glass.
+  // Keep a body length from the others, and off the glass. Sunny and the chasers do not shy away from each other:
+  // a chaser has to be able to reach Sunny, and Sunny dodges by darting instead.
   for (const o of fish) {
-    if (o === f) continue;
+    if (o === f || (f === sunny) !== (o === sunny)) continue;
     const away = sub(f.pos, o.pos);
     const d = len(away);
     const room = (f.size + o.size) * T * 0.55;
@@ -529,11 +684,13 @@ function step(f: Fish, dt: number): void {
   }
   f.tail += dt * (3 + (len(f.vel) / T) * 2.2);
   if (!free) {
+    f.chomp = Math.max(0, f.chomp - dt * 2);
     if (Math.random() < dt * 0.08) puff(add(f.pos, mul(heading(f), f.size * T * 0.5)), 1);
     return;
   }
 
   f.chomp = Math.max(0, f.chomp - dt * 3);
+  checkCaught();
   const mouth = add(f.pos, mul(heading(f), f.size * T * 0.45));
   prune(food, (fd) => {
     if (len(sub(fd.pos, mouth)) >= f.size * T * 0.45) return true;
@@ -717,12 +874,13 @@ function palette(f: Fish): { body: string; dark: string; light: string } {
   return f;
 }
 
-function drawFish(f: Fish): void {
-  const s = f.size * T;
+function drawFish(f: Fish, scale = 1, alpha = 1): void {
+  const s = f.size * T * scale;
   const dir = heading(f);
   const c = palette(f);
   const flip = dir.x < 0;
   ctx.save();
+  ctx.globalAlpha = alpha;
   ctx.translate(f.pos.x, f.pos.y);
   ctx.scale(flip ? -1 : 1, 1);
   ctx.rotate(clamp(Math.atan2(dir.y, Math.abs(dir.x)), -0.6, 0.6)); // tilt a little, never belly-up
@@ -815,6 +973,17 @@ function drawFish(f: Fish): void {
     ctx.arc(s * 0.255, -s * 0.125, s * 0.018, 0, Math.PI * 2);
     ctx.fill();
   } else {
+    if (f.chomp > 0) {
+      // Jaws snapping shut on Sunny.
+      const open = f.chomp * (0.08 + Math.abs(Math.sin(now * 16)) * 0.4);
+      ctx.fillStyle = '#1a0a10';
+      ctx.beginPath();
+      ctx.moveTo(s * 0.28, s * 0.06);
+      ctx.lineTo(s * 0.54, s * 0.06 - s * open * 0.5);
+      ctx.lineTo(s * 0.54, s * 0.06 + s * open * 0.5);
+      ctx.closePath();
+      ctx.fill();
+    }
     // Big white eyes with blue pupils that look towards the target.
     const scared = f.frightened > 0 && f.homeward <= 0;
     const look = sub(f.target, f.pos);
@@ -840,6 +1009,18 @@ function drawFish(f: Fish): void {
     }
   }
   ctx.restore();
+}
+
+function drawSunny(): void {
+  if (caught !== null) {
+    // Shrinking into the catcher's mouth.
+    const k = Math.min(1, caught.t / CHOMP_TIME);
+    drawFish(sunny, 1 - k * 0.85, 1 - k);
+    return;
+  }
+  // Fading in at the rock house door, then blinking while it cannot be caught.
+  const blink = safeFor > 0 ? 0.55 + 0.45 * Math.abs(Math.sin(now * 8)) : 1;
+  drawFish(sunny, 1, blink * (1 - fadeIn));
 }
 
 function drawTargets(): void {
@@ -908,7 +1089,13 @@ function updateHint(): void {
 
 let modeText = '';
 function updateMode(): void {
-  const text = fish.some((f) => f.frightened > 0)
+  const resting = Math.max(0, ...fish.map((f) => f.resting));
+  const tally = timesCaught === 1 ? 'once' : `${timesCaught} times`;
+  const text = caught !== null
+    ? `Chomp! ${caught.by.name} caught Sunny.`
+    : resting > 0
+      ? `Sunny is back at the rock house (caught ${tally}). The others rest in their corners for ${Math.ceil(resting)} s.`
+      : fish.some((f) => f.frightened > 0)
     ? 'Sunny ate a glowing pellet, and the others are scared.'
     : mode === 'chase'
       ? `Chasing Sunny for ${Math.ceil(modeLeft)} s.`
@@ -950,7 +1137,15 @@ function frame(t: number): void {
   last = t;
   now += dt;
 
-  if (!fish.some((f) => f.frightened > 0)) {
+  if (caught !== null) {
+    caught.t += dt;
+    if (Math.random() < dt * 20) puff(sunny.pos, 1);
+    if (caught.t >= CHOMP_TIME) respawn();
+  }
+  safeFor = Math.max(0, safeFor - dt);
+  fadeIn = Math.max(0, fadeIn - dt * 1.5);
+
+  if (caught === null && !fish.some((f) => f.frightened > 0 || f.resting > 0)) {
     modeLeft -= dt;
     if (modeLeft <= 0) switchMode();
   }
@@ -982,9 +1177,10 @@ function frame(t: number): void {
   drawTunnels();
   drawWeeds(true);
   drawSand();
+  drawHouse();
   drawFood();
   for (const f of fish) if (f !== sunny) drawFish(f);
-  drawFish(sunny);
+  drawSunny();
   drawWeeds(false);
   drawBubbles();
   if (toggle.checked) drawTargets();
