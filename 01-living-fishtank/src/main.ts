@@ -533,14 +533,19 @@ function chaseTarget(f: Fish): Vec {
   }
 }
 
-// Somewhere for Sunny to dart to: of a few spots it could reach, the one furthest from every chaser.
+// Where a chaser will be in LOOKAHEAD seconds if it keeps its current course. Sunny plans against these points
+// rather than where the chasers are now.
+const LOOKAHEAD = 2;
+const ahead = (o: Fish): Vec => keepIn(add(o.pos, mul(o.vel, LOOKAHEAD)));
+
+// Somewhere for Sunny to dart to: of a few spots it could reach, the one furthest from where every chaser will be.
 // Unlike running straight away from the nearest one, this cannot pin it into a corner.
 function escapeFrom(threats: Fish[]): Vec {
   let best = pickWander();
   let bestScore = -Infinity;
   for (let i = 0; i < 8; i++) {
     const spot = pickWander();
-    const nearestThreat = Math.min(...threats.map((o) => len(sub(o.pos, spot))));
+    const nearestThreat = Math.min(...threats.map((o) => len(sub(ahead(o), spot))));
     const score = nearestThreat - len(sub(spot, sunny.pos)) * 0.25;
     if (score > bestScore) {
       bestScore = score;
@@ -550,11 +555,11 @@ function escapeFrom(threats: Fish[]): Vec {
   return best;
 }
 
-// A spot to drift to that is well away from the chasers, if one turns up; otherwise the clearest spot found.
+// A spot to drift to that will be well away from the chasers, if one turns up; otherwise the clearest spot found.
 function calmSpot(threats: Fish[]): Vec {
   for (let i = 0; i < 8; i++) {
     const spot = pickWander();
-    if (threats.every((o) => len(sub(o.pos, spot)) >= KEEP_AWAY * T)) return spot;
+    if (threats.every((o) => len(sub(ahead(o), spot)) >= KEEP_AWAY * T)) return spot;
   }
   return escapeFrom(threats);
 }
@@ -590,12 +595,14 @@ function think(f: Fish, dt: number): number {
     }
     // Nothing to eat and no cursor: drift about, keeping clear of the chasers.
     const tooClose = (p: Vec): boolean => others.some((o) => len(sub(o.pos, p)) < KEEP_AWAY * T);
+    // A destination is spoiled if a chaser will be near it by the time Sunny could get there.
+    const spoiled = (p: Vec): boolean => others.some((o) => len(sub(ahead(o), p)) < KEEP_AWAY * T);
     if (tooClose(f.pos)) {
-      if (tooClose(f.wander)) f.wander = escapeFrom(others);
+      if (spoiled(f.wander)) f.wander = escapeFrom(others);
       f.target = f.wander;
       return f.speed;
     }
-    if (len(sub(f.wander, f.pos)) < T * 1.5 || tooClose(f.wander)) f.wander = calmSpot(others);
+    if (len(sub(f.wander, f.pos)) < T * 1.5 || spoiled(f.wander)) f.wander = calmSpot(others);
     f.target = f.wander;
     return f.speed * 0.8;
   }
@@ -1043,6 +1050,13 @@ function drawTargets(): void {
     ctx.lineTo(f.target.x + r, f.target.y + r);
     ctx.moveTo(f.target.x + r, f.target.y - r);
     ctx.lineTo(f.target.x - r, f.target.y + r);
+    ctx.stroke();
+    // Where Sunny expects this chaser to be in LOOKAHEAD seconds.
+    const p = ahead(f);
+    ctx.globalAlpha = 0.45;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, T * 0.6, 0, Math.PI * 2);
     ctx.stroke();
   }
   ctx.restore();
