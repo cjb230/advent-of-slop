@@ -18,6 +18,8 @@ const rand = (lo: number, hi: number): number => lo + Math.random() * (hi - lo);
 const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
 
 type Corner = 'tl' | 'tr' | 'bl' | 'br';
+// A chaser's place on the hidden rails: on the edge from node `from` to node `to`, `prog` of the way along.
+type Rail = { from: number; to: number; prog: number };
 type Role = 'chomper' | 'chaser' | 'ambusher' | 'flanker' | 'shy';
 
 interface Fish {
@@ -39,6 +41,7 @@ interface Fish {
   homeward: number; // seconds left swimming home after being caught
   wander: Vec;
   bolt: number; // seconds left of a startled dart (chomper only)
+  rail: Rail | null; // the four chasers ride hidden rails; Sunny swims free
 }
 
 type FishKind = Pick<Fish, 'name' | 'role' | 'rule' | 'body' | 'dark' | 'light' | 'corner' | 'size' | 'speed'>;
@@ -131,6 +134,8 @@ function layout(): void {
     rocks.push({ x: rand(0.05, 0.95) * W, w: rand(1.5, 3.5) * T, h: rand(0.8, 1.8) * T, shade: rand(0, 1) });
   }
   rocks.sort((a, b) => b.h - a.h);
+  buildRails();
+  for (const f of fish) if (f.role !== 'chomper') placeOnRails(f);
 }
 
 // The water the fish may swim in, kept a little away from the glass, the surface and the sand.
@@ -148,6 +153,142 @@ const pickWander = (): Vec => {
   return v(rand(w.l, w.r), rand(w.t, w.b));
 };
 
+// ---- the hidden rails ----------------------------------------------------------------------------------------
+// Like the arcade maze, the chasers move along a grid of corridors. At each junction they take the next node
+// closest to their target, never turning back, so they cannot cut corners and are easy to outswim.
+let cols = 2;
+let rows = 2;
+let links: Set<number>[] = [];
+
+const nodeAt = (i: number, j: number): number => j * cols + i;
+function nodePos(n: number): Vec {
+  const w = water();
+  const i = n % cols;
+  const j = Math.floor(n / cols);
+  return v(w.l + ((w.r - w.l) * i) / (cols - 1), w.t + ((w.b - w.t) * j) / (rows - 1));
+}
+function gridNeighbours(n: number): number[] {
+  const i = n % cols;
+  const j = Math.floor(n / cols);
+  const out: number[] = [];
+  // Order matters: ties are broken up, left, down, right, as in the arcade.
+  if (j > 0) out.push(nodeAt(i, j - 1));
+  if (i > 0) out.push(nodeAt(i - 1, j));
+  if (j < rows - 1) out.push(nodeAt(i, j + 1));
+  if (i < cols - 1) out.push(nodeAt(i + 1, j));
+  return out;
+}
+const linksOf = (n: number): Set<number> => links[n] ?? new Set<number>();
+const join = (a: number, b: number): void => {
+  linksOf(a).add(b);
+  linksOf(b).add(a);
+};
+
+function buildRails(): void {
+  const w = water();
+  const gap = T * 2.6;
+  cols = Math.max(3, Math.round((w.r - w.l) / gap) + 1);
+  rows = Math.max(3, Math.round((w.b - w.t) / gap) + 1);
+  const count = cols * rows;
+  links = Array.from({ length: count }, () => new Set<number>());
+  // A random spanning tree, so every node is reachable...
+  const seen = new Set<number>([0]);
+  const stack = [0];
+  while (stack.length > 0) {
+    const n = stack[stack.length - 1] ?? 0;
+    const fresh = gridNeighbours(n).filter((m) => !seen.has(m));
+    if (fresh.length === 0) {
+      stack.pop();
+      continue;
+    }
+    const m = fresh[Math.floor(Math.random() * fresh.length)] ?? n;
+    join(n, m);
+    seen.add(m);
+    stack.push(m);
+  }
+  // ...plus plenty of loops...
+  for (let n = 0; n < count; n++) {
+    for (const m of gridNeighbours(n)) if (m > n && Math.random() < 0.45) join(n, m);
+  }
+  // ...and no dead ends, because a chaser may never turn back.
+  for (let n = 0; n < count; n++) {
+    if (linksOf(n).size >= 2) continue;
+    const spare = gridNeighbours(n).filter((m) => !linksOf(n).has(m));
+    const m = spare[Math.floor(Math.random() * spare.length)];
+    if (m !== undefined) join(n, m);
+  }
+}
+
+function nearestNode(p: Vec): number {
+  let best = 0;
+  let bestD = Infinity;
+  for (let n = 0; n < cols * rows; n++) {
+    const d = len(sub(nodePos(n), p));
+    if (d < bestD) {
+      bestD = d;
+      best = n;
+    }
+  }
+  return best;
+}
+
+function placeOnRails(f: Fish): void {
+  const from = nearestNode(f.pos);
+  const options = [...linksOf(from)];
+  f.rail = { from, to: options[Math.floor(Math.random() * options.length)] ?? from, prog: 0 };
+  f.pos = nodePos(from);
+}
+
+function reverseRail(f: Fish): void {
+  if (f.rail === null) return;
+  const { from, to, prog } = f.rail;
+  f.rail = { from: to, to: from, prog: 1 - prog };
+}
+
+function chooseNext(at: number, cameFrom: number, target: Vec, randomly: boolean): number {
+  const all = gridNeighbours(at).filter((m) => linksOf(at).has(m));
+  const ahead = all.filter((m) => m !== cameFrom);
+  const options = ahead.length > 0 ? ahead : all;
+  if (randomly) return options[Math.floor(Math.random() * options.length)] ?? cameFrom;
+  let best = options[0] ?? cameFrom;
+  let bestD = Infinity;
+  for (const m of options) {
+    const d = len(sub(nodePos(m), target));
+    if (d < bestD - 0.5) {
+      bestD = d;
+      best = m;
+    }
+  }
+  return best;
+}
+
+// Moves a chaser along its rails, and lets its body follow the rail point with a little lag so turns curve.
+function ride(f: Fish, speed: number, dt: number): void {
+  if (f.rail === null) placeOnRails(f);
+  const r = f.rail;
+  if (r === null) return;
+  let budget = speed * dt;
+  for (let guard = 0; budget > 0 && guard < 8; guard++) {
+    const edge = Math.max(1, len(sub(nodePos(r.to), nodePos(r.from))));
+    const left = (1 - r.prog) * edge;
+    if (budget < left) {
+      r.prog += budget / edge;
+      budget = 0;
+    } else {
+      budget -= left;
+      const next = chooseNext(r.to, r.from, f.target, f.frightened > 0 && f.homeward <= 0);
+      r.from = r.to;
+      r.to = next;
+      r.prog = 0;
+    }
+  }
+  const a = nodePos(r.from);
+  const point = add(a, mul(sub(nodePos(r.to), a), r.prog));
+  const moved = mul(sub(point, f.pos), 1 - Math.exp(-dt * 7));
+  if (dt > 0 && len(moved) > 0.01) f.vel = mul(moved, 1 / dt);
+  f.pos = add(f.pos, moved);
+}
+
 // ---- the fish ------------------------------------------------------------------------------------------------
 function makeFish(kind: FishKind): Fish {
   const start = v(rand(0.25, 0.75) * W, rand(0.3, 0.6) * H);
@@ -162,6 +303,7 @@ function makeFish(kind: FishKind): Fish {
     homeward: 0,
     wander: start,
     bolt: 0,
+    rail: null,
   };
 }
 
@@ -186,7 +328,7 @@ const ember = makeFish({
     light: '#ff9d8c',
     corner: 'tr',
     size: 1.5,
-    speed: 3.9,
+    speed: 3.4,
 });
 const blush = makeFish({
     name: 'Blush',
@@ -197,7 +339,7 @@ const blush = makeFish({
     light: '#ffe3f4',
     corner: 'tl',
     size: 1.5,
-    speed: 3.6,
+    speed: 3.1,
 });
 const frost = makeFish({
     name: 'Frost',
@@ -208,7 +350,7 @@ const frost = makeFish({
     light: '#b8f7ff',
     corner: 'br',
     size: 1.5,
-    speed: 3.6,
+    speed: 3.1,
 });
 const tango = makeFish({
     name: 'Tango',
@@ -219,9 +361,10 @@ const tango = makeFish({
     light: '#ffe0b0',
     corner: 'bl',
     size: 1.5,
-    speed: 3.6,
+    speed: 3.1,
 });
 fish = [sunny, ember, blush, frost, tango];
+for (const f of fish) if (f.role !== 'chomper') placeOnRails(f);
 
 // ---- modes ---------------------------------------------------------------------------------------------------
 type Mode = 'scatter' | 'chase';
@@ -234,7 +377,7 @@ function switchMode(): void {
   mode = mode === 'scatter' ? 'chase' : 'scatter';
   modeLeft = mode === 'chase' ? CHASE_SECONDS : SCATTER_SECONDS;
   // As in the arcade, a change of mode makes everyone turn round.
-  for (const f of fish) if (f !== sunny && f.frightened <= 0 && f.homeward <= 0) f.vel = mul(f.vel, -0.8);
+  for (const f of fish) if (f !== sunny && f.frightened <= 0 && f.homeward <= 0) reverseRail(f);
 }
 
 // ---- food and bubbles ----------------------------------------------------------------------------------------
@@ -294,10 +437,10 @@ function nearest<I extends { pos: Vec }>(from: Vec, list: I[]): I | null {
 }
 
 function scatterTarget(f: Fish): Vec {
-  // Loop round the corner instead of parking on it.
-  const c = cornerPoint(f.corner ?? 'tl');
-  const a = now * 0.9 + fish.indexOf(f) * 1.7;
-  return add(c, v(Math.cos(a) * T * 1.6, Math.sin(a) * T * 1.1));
+  // A point just past the fish's corner: it can never get there, so it loops round the nearby corridors.
+  const w = water();
+  const c = f.corner ?? 'tl';
+  return v(c[1] === 'l' ? w.l - T : w.r + T, c[0] === 't' ? w.t - T : w.b + T);
 }
 
 function chaseTarget(f: Fish): Vec {
@@ -324,9 +467,9 @@ function think(f: Fish, dt: number): number {
     f.bolt -= dt;
     const others = fish.filter((o) => o !== sunny && o.frightened <= 0 && o.homeward <= 0);
     const threat = nearest(sunny.pos, others);
-    if (threat !== null && len(sub(threat.pos, sunny.pos)) < T * 2.2 && f.bolt < -1.2) {
+    if (threat !== null && len(sub(threat.pos, sunny.pos)) < T * 3 && f.bolt < -1) {
       f.wander = keepIn(add(sunny.pos, mul(norm(sub(sunny.pos, threat.pos)), T * 9)));
-      f.bolt = 0.9;
+      f.bolt = 1.2;
     }
     const prey = nearest(sunny.pos, fish.filter((o) => o.frightened > 0 && o.homeward <= 0));
     const meal = nearest(add(sunny.pos, mul(heading(sunny), T * 2)), food);
@@ -344,7 +487,7 @@ function think(f: Fish, dt: number): number {
     }
     if (len(sub(f.wander, f.pos)) < T * 1.5) f.wander = pickWander();
     f.target = f.wander;
-    return f.speed * 0.6;
+    return f.speed * 0.8;
   }
 
   if (f.homeward > 0) {
@@ -353,12 +496,11 @@ function think(f: Fish, dt: number): number {
     return f.speed * 1.5;
   }
   if (f.frightened > 0) {
-    f.frightened -= dt;
-    if (len(sub(f.wander, f.pos)) < T * 1.5 || Math.random() < dt * 0.4) f.wander = pickWander();
-    f.target = f.wander;
+    f.frightened -= dt; // turns at random at each junction; see ride()
+    f.target = f.pos;
     return f.speed * 0.6;
   }
-  f.target = keepIn(mode === 'chase' ? chaseTarget(f) : scatterTarget(f));
+  f.target = mode === 'chase' ? chaseTarget(f) : scatterTarget(f);
   return f.speed;
 }
 
@@ -367,16 +509,20 @@ function frighten(): void {
     if (o === sunny) continue;
     o.frightened = 7;
     o.homeward = 0;
-    o.vel = mul(o.vel, -1);
-    o.wander = pickWander();
+    reverseRail(o);
   }
 }
 
 function step(f: Fish, dt: number): void {
   const maxSpeed = think(f, dt) * T;
+  if (f !== sunny) {
+    ride(f, maxSpeed, dt);
+    f.tail += dt * (3 + (len(f.vel) / T) * 2.2);
+    if (Math.random() < dt * 0.08) puff(add(f.pos, mul(heading(f), f.size * T * 0.5)), 1);
+    return;
+  }
   const to = sub(f.target, f.pos);
-  const arrive = f === sunny ? 1 : clamp(len(to) / (T * 2), 0.35, 1);
-  let force = sub(mul(norm(to), maxSpeed * arrive), f.vel);
+  let force = sub(mul(norm(to), maxSpeed), f.vel);
 
   // Keep a body length from the others, and off the glass.
   for (const o of fish) {
@@ -399,10 +545,6 @@ function step(f: Fish, dt: number): void {
   f.pos = v(clamp(f.pos.x, T * 0.6, W - T * 0.6), clamp(f.pos.y, surface + T * 0.6, sandTop - T * 0.4));
   f.tail += dt * (3 + (len(f.vel) / T) * 2.2);
 
-  if (f !== sunny) {
-    if (Math.random() < dt * 0.08) puff(add(f.pos, mul(heading(f), f.size * T * 0.5)), 1);
-    return;
-  }
   f.chomp = Math.max(0, f.chomp - dt * 3);
   const mouth = add(f.pos, mul(heading(f), f.size * T * 0.45));
   prune(food, (fd) => {
@@ -688,6 +830,24 @@ function drawFish(f: Fish): void {
   ctx.restore();
 }
 
+function drawRails(): void {
+  ctx.save();
+  ctx.strokeStyle = 'rgba(160,220,255,0.16)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let n = 0; n < cols * rows; n++) {
+    for (const m of linksOf(n)) {
+      if (m < n) continue;
+      const a = nodePos(n);
+      const b = nodePos(m);
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+    }
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
 function drawTargets(): void {
   ctx.save();
   for (const f of fish) {
@@ -736,7 +896,7 @@ panel.innerHTML = `
   <ul class="cast">${fish
     .map((f) => `<li><span class="swatch" style="--c:${f.body};--d:${f.dark}"></span><span><b>${f.name}</b> ${f.rule}</span></li>`)
     .join('')}</ul>
-  <label class="toggle"><input type="checkbox" /> Show where each fish is aiming <kbd>T</kbd></label>
+  <label class="toggle"><input type="checkbox" /> Show the hidden rails, and where each fish is aiming <kbd>T</kbd></label>
   <button class="fold" type="button" aria-expanded="true">Hide</button>
 `;
 const hintEl = panel.querySelector<HTMLElement>('.hint')!;
@@ -816,6 +976,7 @@ function frame(t: number): void {
   drawWeeds(true);
   drawSand();
   drawFood();
+  if (toggle.checked) drawRails();
   for (const f of fish) if (f !== sunny) drawFish(f);
   drawFish(sunny);
   drawWeeds(false);
