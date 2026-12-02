@@ -252,22 +252,44 @@ function nearestTunnel(y: number): number {
 }
 const inLane = (y: number): boolean => Math.abs(y - nearestTunnel(y)) < laneHalf();
 
-// Where Sunny should head to reach `to`: straight there, or into a tunnel when going round is clearly shorter.
-function routeTo(from: Vec, to: Vec): Vec {
-  let best = to;
+// Which tunnel, if any, makes the trip from `from` to `to` clearly shorter than going straight.
+function tunnelFor(from: Vec, to: Vec): { ty: number; goLeft: boolean } | null {
+  let best: { ty: number; goLeft: boolean } | null = null;
   let bestCost = len(sub(to, from)) * 0.8;
   for (const ty of tunnelYs()) {
     for (const goLeft of [true, false]) {
       const cost = len(sub(v(goLeft ? 0 : W, ty), from)) + len(sub(to, v(goLeft ? W : 0, ty)));
       if (cost >= bestCost) continue;
       bestCost = cost;
-      // Line up with the mouth first, then swim through it.
-      const lined = Math.abs(from.y - ty) < laneHalf() * 0.6;
-      best = lined ? v(goLeft ? -T * 3 : W + T * 3, ty) : v(goLeft ? T * 2 : W - T * 2, ty);
+      best = { ty, goLeft };
     }
   }
   return best;
 }
+
+// Where Sunny should head to reach `to`: straight there, or into a tunnel when going round is clearly shorter.
+function routeTo(from: Vec, to: Vec): Vec {
+  const tunnel = tunnelFor(from, to);
+  if (tunnel === null) return to;
+  const { ty, goLeft } = tunnel;
+  // Line up with the mouth first, then swim through it.
+  const lined = Math.abs(from.y - ty) < laneHalf() * 0.6;
+  return lined ? v(goLeft ? -T * 3 : W + T * 3, ty) : v(goLeft ? T * 2 : W - T * 2, ty);
+}
+
+// The whole trip as a path of points, unwrapped: a trip through a tunnel carries on past the glass, and the far
+// side is shifted by the tank's width so the path is one continuous line.
+function tripPath(from: Vec, to: Vec): Vec[] {
+  const tunnel = tunnelFor(from, to);
+  if (tunnel === null) return [from, to];
+  const { ty, goLeft } = tunnel;
+  const shift = goLeft ? -W : W;
+  return [from, v(goLeft ? T * 2 : W - T * 2, ty), v(goLeft ? 0 : W, ty), v(to.x + shift, to.y)];
+}
+
+// Sunny coming out of a tunnel throws the chasers off: they do not rethink their aim for this long.
+const LOST_TIME = 4;
+let lostFor = 0;
 
 // Chasers only rethink where to aim this often, and steer at that point in between.
 const RETARGET_EVERY = 1.5;
@@ -301,7 +323,7 @@ const sunny = makeFish({
     light: '#fff2a6',
     corner: null,
     size: 1.7,
-    speed: 4.4,
+    speed: 1.76,
 });
 const ember = makeFish({
     name: 'Ember',
@@ -312,7 +334,7 @@ const ember = makeFish({
     light: '#ff9d8c',
     corner: 'tr',
     size: 2.6,
-    speed: 2.7,
+    speed: 1.08,
 });
 const blush = makeFish({
     name: 'Blush',
@@ -323,7 +345,7 @@ const blush = makeFish({
     light: '#ffe3f4',
     corner: 'tl',
     size: 2.6,
-    speed: 2.4,
+    speed: 0.96,
 });
 const frost = makeFish({
     name: 'Frost',
@@ -334,7 +356,7 @@ const frost = makeFish({
     light: '#b8f7ff',
     corner: 'br',
     size: 2.6,
-    speed: 2.4,
+    speed: 0.96,
 });
 const tango = makeFish({
     name: 'Tango',
@@ -345,7 +367,7 @@ const tango = makeFish({
     light: '#ffe0b0',
     corner: 'bl',
     size: 2.6,
-    speed: 2.4,
+    speed: 0.96,
 });
 fish = [sunny, ember, blush, frost, tango];
 
@@ -401,6 +423,7 @@ function respawn(): void {
   sunny.bolt = 0;
   sunny.wander = pickWander();
   evade = null;
+  lostFor = 0;
   safeFor = SAFE_TIME;
   fadeIn = 1;
   for (const o of fish) {
@@ -547,12 +570,25 @@ const wrapX = (p: Vec): Vec => v(p.x < 0 ? p.x + W : p.x > W ? p.x - W : p.x, p.
 // through a tunnel if that is its route, and each chaser keeps its course. Measured to the chaser's body.
 function clearance(dest: Vec, speed: number, threats: Fish[]): number {
   if (threats.length === 0) return Infinity;
-  const way = routeTo(sunny.pos, dest);
-  const dir = norm(sub(way, sunny.pos));
-  const reach = len(sub(way, sunny.pos));
+  const path = tripPath(sunny.pos, dest);
+  // Where Sunny will be after swimming `d` along the path.
+  const along = (d: number): Vec => {
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1] as Vec;
+      const b = path[i] as Vec;
+      const seg = len(sub(b, a));
+      if (d <= seg || i === path.length - 1) return add(a, mul(norm(sub(b, a)), Math.min(d, seg)));
+      d -= seg;
+    }
+    return sunny.pos;
+  };
+  // While Sunny is inside a tunnel the chasers cannot get at it.
+  const hidden = (p: Vec): boolean => p.x < 0 || p.x > W;
   let least = Infinity;
   for (let t = PLAN_STEP; t <= LOOKAHEAD + 1e-6; t += PLAN_STEP) {
-    const me = wrapX(add(sunny.pos, mul(dir, Math.min(speed * t, reach))));
+    const raw = along(speed * t);
+    if (hidden(raw)) continue;
+    const me = wrapX(raw);
     for (const o of threats) least = Math.min(least, len(sub(ahead(o, t), me)) - o.size * T * 0.5);
   }
   return least;
@@ -568,6 +604,8 @@ function bestEscape(threats: Fish[], speed: number, current?: Vec): { spot: Vec;
     options.push(keepIn(add(sunny.pos, v(Math.cos(a) * T * 7, Math.sin(a) * T * 7))));
   }
   for (let i = 0; i < 6; i++) options.push(pickWander());
+  // Out through either pair of tunnels, to just inside the far side.
+  for (const ty of tunnelYs()) options.push(v(T * 4, ty), v(W - T * 4, ty));
   const score = (clear: number, spot: Vec): number => Math.min(clear, 10 * T) - len(sub(spot, sunny.pos)) * 0.05;
   let best = current ?? pickWander();
   let bestClear = clearance(best, speed, threats);
@@ -690,7 +728,7 @@ function think(f: Fish, dt: number): number {
     return f.speed * 0.6;
   }
   f.retarget -= dt;
-  if (f.retarget <= 0) {
+  if (f.retarget <= 0 && lostFor <= 0) {
     f.retarget = RETARGET_EVERY;
     f.target = keepIn(mode === 'chase' ? chaseTarget(f) : scatterTarget(f));
   }
@@ -747,8 +785,13 @@ function step(f: Fish, dt: number): void {
     const ty = nearestTunnel(f.pos.y);
     const s = f.size * T;
     f.pos.y = clamp(f.pos.y, ty - laneHalf(), ty + laneHalf());
-    if (f.pos.x < -s * 0.6) f.pos.x = W + s * 0.5;
-    else if (f.pos.x > W + s * 0.6) f.pos.x = -s * 0.5;
+    if (f.pos.x < -s * 0.6) {
+      f.pos.x = W + s * 0.5;
+      lostFor = LOST_TIME;
+    } else if (f.pos.x > W + s * 0.6) {
+      f.pos.x = -s * 0.5;
+      lostFor = LOST_TIME;
+    }
   } else if (!inside) {
     f.pos.x = clamp(f.pos.x, margin, W - margin);
   }
@@ -1182,6 +1225,8 @@ function updateMode(): void {
     ? `Chomp! ${caught.by.name} caught Sunny.`
     : resting > 0
       ? `Sunny is back at the rock house (caught ${tally}). The others rest in their corners for ${Math.ceil(resting)} s.`
+      : lostFor > 0
+      ? `Sunny slipped through a pipe: the others have lost track of it for ${Math.ceil(lostFor)} s.`
       : fish.some((f) => f.frightened > 0)
     ? 'Sunny ate a glowing pellet, and the others are scared.'
     : mode === 'chase'
@@ -1230,6 +1275,7 @@ function frame(t: number): void {
     if (caught.t >= CHOMP_TIME) respawn();
   }
   safeFor = Math.max(0, safeFor - dt);
+  lostFor = Math.max(0, lostFor - dt);
   fadeIn = Math.max(0, fadeIn - dt * 1.5);
 
   if (caught === null && !fish.some((f) => f.frightened > 0 || f.resting > 0)) {
